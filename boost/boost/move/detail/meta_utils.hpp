@@ -18,6 +18,7 @@
 #  pragma once
 #endif
 
+#include <cstddef>
 #include <boost/move/detail/workaround.hpp>  //forceinline
 #include <boost/move/detail/meta_utils_core.hpp>
 #include <boost/move/detail/addressof.hpp>
@@ -208,7 +209,25 @@ struct identity
 {
    typedef T type;
    typedef typename add_const_lvalue_reference<T>::type reference;
+
    BOOST_MOVE_FORCEINLINE reference operator()(reference t) const
+   {  return t;   }
+
+   //For transparent types
+   template<class K>
+   BOOST_MOVE_FORCEINLINE const K & operator()(const K &t) const
+   {  return t;   }
+};
+
+//////////////////////////////////////
+//             identity
+//////////////////////////////////////
+template <>
+struct identity<void>
+{
+   template <class U>
+   BOOST_MOVE_FORCEINLINE typename add_const_lvalue_reference<U>::type
+      operator()(typename add_const_lvalue_reference<U>::type t) const
    {  return t;   }
 };
 
@@ -223,7 +242,7 @@ struct is_class_or_union
    static char is_class_or_union_tester(void(U::*)(void));
    template <class U>
    static twochar is_class_or_union_tester(...);
-   static const bool value = sizeof(is_class_or_union_tester<T>(0)) == sizeof(char);
+   static const bool value = sizeof(is_class_or_union_tester<T>(BOOST_NULLPTR)) == sizeof(char);
 };
 
 //////////////////////////////////////
@@ -239,8 +258,8 @@ struct has_pointer_type
 {
    struct two { char c[2]; };
    template <class U> static two test(...);
-   template <class U> static char test(typename U::pointer* = 0);
-   static const bool value = sizeof(test<T>(0)) == 1;
+   template <class U> static char test(typename U::pointer*);
+   static const bool value = sizeof(test<T>(BOOST_NULLPTR)) == 1;
 };
 
 //////////////////////////////////////
@@ -251,17 +270,50 @@ struct has_pointer_type
 //use intrinsic since in MSVC
 //overaligned types can't go through ellipsis
 template <class T, class U>
-struct is_convertible
+struct is_convertible_impl
 {
+   #if !defined(BOOST_NO_CXX11_RVALUE_REFERENCES)
+   //In a template, some MSVC versions (e.g. 14.0, 14.1) return false for
+   //__is_convertible_to(F, F*) when F is a function type use T&& instead.
+   static const bool value = __is_convertible_to(T&&, U);
+   #else
    static const bool value = __is_convertible_to(T, U);
+   #endif
+};
+
+#elif !defined(BOOST_NO_CXX11_RVALUE_REFERENCES) && !defined(BOOST_NO_CXX11_DECLTYPE) && \
+      !defined(BOOST_NO_CXX11_SFINAE_EXPR)    && !defined(BOOST_NO_CXX11_FUNCTION_TEMPLATE_DEFAULT_ARGS)
+
+//C++11 implementation: converts an xvalue when T is not a reference, so that
+//move-only types are reported as convertible, and an ill-formed conversion is "false".
+template <class T>
+T&& is_convertible_declval() BOOST_NOEXCEPT;
+
+template <class T, class U>
+class is_convertible_impl
+{
+   typedef char true_t;
+   class false_t { char dummy[2]; };
+   template<class V> static void sink(V);
+   template<class F, class V, class = decltype(sink<V>(is_convertible_declval<F>()))>
+   static true_t  dispatch(int);
+   template<class, class>
+   static false_t dispatch(...);
+   public:
+   static const bool value = sizeof(dispatch<T, U>(0)) == sizeof(true_t);
 };
 
 #else
 
 template <class T, class U>
-class is_convertible
+class is_convertible_impl
 {
+   #if !defined(BOOST_NO_CXX11_RVALUE_REFERENCES)
+   //T&& is an rvalue when T is not a reference and an lvalue when T is an lvalue reference
+   typedef T&& t_reference;
+   #else
    typedef typename add_lvalue_reference<T>::type t_reference;
+   #endif
    typedef char true_t;
    class false_t { char dummy[2]; };
    static false_t dispatch(...);
@@ -272,6 +324,84 @@ class is_convertible
 };
 
 #endif
+
+template <class T> struct is_convertible_cv_void                      {  static const bool value = false; };
+template <>        struct is_convertible_cv_void<void>                {  static const bool value = true;  };
+template <>        struct is_convertible_cv_void<const void>          {  static const bool value = true;  };
+template <>        struct is_convertible_cv_void<volatile void>       {  static const bool value = true;  };
+template <>        struct is_convertible_cv_void<const volatile void> {  static const bool value = true;  };
+
+//No type is convertible to an array or a function type, they can't be returned or passed by value.
+//The parameter of is_convertible_impl::sink/dispatch would decay them to a pointer, so they are filtered
+//No type can be converted to an abstract class (an object can't be created)
+#if (defined(_MSC_VER) && (_MSC_VER >= 1400)) || defined(__GNUC__)
+#define BOOST_MOVE_IS_CONVERTIBLE_ABSTRACT_TARGET(U) __is_abstract(U)
+#else
+#define BOOST_MOVE_IS_CONVERTIBLE_ABSTRACT_TARGET(U) false
+#endif
+
+#if defined(_MSC_VER) && (_MSC_VER >= 1400)
+
+//The intrinsic is correct for function types (older MSVC versions apply "const" to function types)
+template <class U>
+struct is_convertible_invalid_target
+{  static const bool value = BOOST_MOVE_IS_CONVERTIBLE_ABSTRACT_TARGET(U);  };
+
+#else
+
+//A non-reference type for which const U is not const is a function type
+template <class T> struct is_convertible_const          {  static const bool value = false; };
+template <class T> struct is_convertible_const<const T> {  static const bool value = true;  };
+
+template <class U>
+struct is_convertible_invalid_target
+{  static const bool value = !is_convertible_const<const U>::value || BOOST_MOVE_IS_CONVERTIBLE_ABSTRACT_TARGET(U);  };
+
+
+//Reference types filter
+template <class U>
+struct is_convertible_invalid_target<U&>
+{  static const bool value = false;  };
+
+#if !defined(BOOST_NO_CXX11_RVALUE_REFERENCES)
+template <class U>
+struct is_convertible_invalid_target<U&&>
+{  static const bool value = false;  };
+#endif
+
+#endif
+
+#undef BOOST_MOVE_IS_CONVERTIBLE_ABSTRACT_TARGET
+
+template <class U>
+struct is_convertible_invalid_target<U[]>
+{  static const bool value = true;  };
+
+template <class U, std::size_t N>
+struct is_convertible_invalid_target<U[N]>
+{  static const bool value = true;  };
+
+//void can't be passed or converted as an expression: any (cv) void converts
+//to any (cv) void, and void and non-void types are not convertible.
+//Array and function types are not valid targets.
+template < class T, class U
+         , bool = is_convertible_cv_void<T>::value || is_convertible_cv_void<U>::value ||
+                  is_convertible_invalid_target<U>::value>
+struct is_convertible_void_filter
+   : is_convertible_impl<T, U>
+{};
+
+template <class T, class U>
+struct is_convertible_void_filter<T, U, true>
+{
+   static const bool value = is_convertible_cv_void<T>::value && is_convertible_cv_void<U>::value;
+};
+
+template <class T, class U>
+struct is_convertible
+   : is_convertible_void_filter<T, U>
+{};
+
 
 template <class T, class U, bool IsSame = is_same<T, U>::value>
 struct is_same_or_convertible
@@ -509,7 +639,14 @@ template< class T >
 struct add_rvalue_reference<T &>
 {  typedef T & type; };
 
+template< class T, std::size_t N >
+struct add_rvalue_reference<T[N]>
+{  typedef T (&type)[N]; };
+
 #endif // #ifndef BOOST_NO_CXX11_RVALUE_REFERENCES
+
+template <typename T>
+typename boost::move_detail::add_rvalue_reference<T>::type declval() BOOST_NOEXCEPT;
 
 template< class T > struct remove_rvalue_reference { typedef T type; };
 

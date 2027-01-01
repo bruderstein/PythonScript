@@ -42,10 +42,13 @@
 #include <boost/intrusive/detail/mpl.hpp>
 // move
 #include <boost/move/utility_core.hpp>
+#include <boost/move/detail/meta_utils.hpp>   //declval
 // move/detail
 #if defined(BOOST_NO_CXX11_VARIADIC_TEMPLATES)
 #include <boost/move/detail/fwd_macros.hpp>
 #endif
+
+#include <boost/assert.hpp>
 
 #ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
 
@@ -76,6 +79,22 @@
 #define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_MAX 9
 #include <boost/intrusive/detail/has_member_function_callable_with.hpp>
 
+//max_size and select_on_container_copy_construction are detected as calls, so
+//that members from a base class or with other return types are found too
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_FUNCNAME max_size
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_NS_BEG namespace boost { namespace container { namespace dtl {
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_NS_END   }}}
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_MIN 0
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_MAX 0
+#include <boost/intrusive/detail/has_member_function_callable_with.hpp>
+
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_FUNCNAME select_on_container_copy_construction
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_NS_BEG namespace boost { namespace container { namespace dtl {
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_NS_END   }}}
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_MIN 0
+#define BOOST_INTRUSIVE_HAS_MEMBER_FUNCTION_CALLABLE_WITH_MAX 0
+#include <boost/intrusive/detail/has_member_function_callable_with.hpp>
+
 #if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
 #pragma GCC diagnostic pop
 #endif
@@ -84,13 +103,58 @@
 
 namespace boost {
 namespace container {
+
+#ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
+
 namespace dtl {
+
+template <class T>
+class allocator_traits_dummy
+{
+   public:
+   typedef T value_type;
+   T *allocate(std::size_t){ return 0;  }
+   void deallocate(T *, std::size_t){}
+};
+
+//Destroys *p with its destructor at the end of the scope, unless it is released.
+//If T is trivially destructible, it does nothing, so no exception handling code is generated.
+template<class T, bool = is_trivially_destructible<T>::value>
+class scoped_object_destructor
+{
+   T *mp;
+   scoped_object_destructor(const scoped_object_destructor &);
+   scoped_object_destructor &operator=(const scoped_object_destructor &);
+
+   public:
+   BOOST_CONTAINER_FORCEINLINE explicit scoped_object_destructor(T *p)
+      : mp(p)
+   {}
+
+   BOOST_CONTAINER_FORCEINLINE ~scoped_object_destructor()
+   {  if(mp) mp->~T();  }
+
+   BOOST_CONTAINER_FORCEINLINE void release()
+   {  mp = 0;  }
+};
+
+template<class T>
+class scoped_object_destructor<T, true>
+{
+   public:
+   BOOST_CONTAINER_FORCEINLINE explicit scoped_object_destructor(T *)
+   {}
+
+   BOOST_CONTAINER_FORCEINLINE void release()
+   {}
+};
 
 #if !defined(BOOST_NO_CXX11_VARIADIC_TEMPLATES)
 
 template<class T, class ...Args>
 BOOST_CONTAINER_FORCEINLINE void construct_type(T *p, BOOST_FWD_REF(Args) ...args)
 {
+   BOOST_CONTAINER_ASSUME(p != 0);   //elide the new-expression's null check on placement new
    ::new(const_cast<void*>(static_cast<const volatile void*>(p)), boost_container_new_t()) T(::boost::forward<Args>(args)...);
 }
 
@@ -102,6 +166,7 @@ BOOST_CONTAINER_FORCEINLINE \
    typename dtl::disable_if_c<dtl::is_pair<T>::value, void >::type \
 construct_type(T *p BOOST_MOVE_I##N BOOST_MOVE_UREF##N)\
 {\
+   BOOST_CONTAINER_ASSUME(p != 0);\
    ::new(const_cast<void*>(static_cast<const volatile void*>(p)), boost_container_new_t()) T( BOOST_MOVE_FWD##N );\
 }\
 //
@@ -116,15 +181,9 @@ typename dtl::enable_if<dtl::is_pair<T>, void >::type
    construct_type(T* p)
 {
    dtl::construct_type(dtl::addressof(p->first));
-   BOOST_CONTAINER_TRY{
-      dtl::construct_type(dtl::addressof(p->second));
-   }
-   BOOST_CONTAINER_CATCH(...) {
-      typedef typename T::first_type first_type;
-      dtl::addressof(p->first)->~first_type();
-      BOOST_CONTAINER_RETHROW
-   }
-   BOOST_CONTAINER_CATCH_END
+   dtl::scoped_object_destructor<typename T::first_type> guard_first(dtl::addressof(p->first));
+   dtl::construct_type(dtl::addressof(p->second));
+   guard_first.release();
 }
 
 template<class T, class U>
@@ -135,15 +194,9 @@ typename dtl::enable_if_c
 construct_type(T* p, U &u)
 {
    dtl::construct_type(dtl::addressof(p->first), u.first);
-   BOOST_CONTAINER_TRY{
-      dtl::construct_type(dtl::addressof(p->second), u.second);
-   }
-   BOOST_CONTAINER_CATCH(...) {
-      typedef typename T::first_type first_type;
-      dtl::addressof(p->first)->~first_type();
-      BOOST_CONTAINER_RETHROW
-   }
-   BOOST_CONTAINER_CATCH_END
+   dtl::scoped_object_destructor<typename T::first_type> guard_first(dtl::addressof(p->first));
+   dtl::construct_type(dtl::addressof(p->second), u.second);
+   guard_first.release();
 }
 
 template<class T, class U>
@@ -155,15 +208,9 @@ typename dtl::enable_if_c
 construct_type(T* p, BOOST_RV_REF(U) u)
 {
    dtl::construct_type(dtl::addressof(p->first), ::boost::move(u.first));
-   BOOST_CONTAINER_TRY{
-      dtl::construct_type(dtl::addressof(p->second), ::boost::move(u.second));
-   }
-   BOOST_CONTAINER_CATCH(...) {
-      typedef typename T::first_type first_type;
-      dtl::addressof(p->first)->~first_type();
-      BOOST_CONTAINER_RETHROW
-   }
-   BOOST_CONTAINER_CATCH_END
+   dtl::scoped_object_destructor<typename T::first_type> guard_first(dtl::addressof(p->first));
+   dtl::construct_type(dtl::addressof(p->second), ::boost::move(u.second));
+   guard_first.release();
 }
 
 template<class T, class U, class V>
@@ -172,40 +219,15 @@ typename dtl::enable_if<dtl::is_pair<T>, void >::type
 construct_type(T* p, BOOST_FWD_REF(U) x, BOOST_FWD_REF(V) y)
 {
    dtl::construct_type(dtl::addressof(p->first), ::boost::forward<U>(x));
-   BOOST_CONTAINER_TRY{
-      dtl::construct_type(dtl::addressof(p->second), ::boost::forward<V>(y));
-   }
-   BOOST_CONTAINER_CATCH(...) {
-      typedef typename T::first_type first_type;
-      dtl::addressof(p->first)->~first_type();
-      BOOST_CONTAINER_RETHROW
-   }
-   BOOST_CONTAINER_CATCH_END
+   dtl::scoped_object_destructor<typename T::first_type> guard_first(dtl::addressof(p->first));
+   dtl::construct_type(dtl::addressof(p->second), ::boost::forward<V>(y));
+   guard_first.release();
 }
 
 }  //namespace dtl
 
-#ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
-
 template<class T, class VoidAllocator, class Options>
 class small_vector_allocator;
-
-namespace allocator_traits_detail {
-
-#if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-
-BOOST_INTRUSIVE_HAS_STATIC_MEMBER_FUNC_SIGNATURE(has_max_size, max_size)
-BOOST_INTRUSIVE_HAS_STATIC_MEMBER_FUNC_SIGNATURE(has_select_on_container_copy_construction, select_on_container_copy_construction)
-
-
-#if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
-#pragma GCC diagnostic pop
-#endif
-
-}  //namespace allocator_traits_detail {
 
 namespace dtl {
 
@@ -252,6 +274,94 @@ BOOST_INTRUSIVE_INSTANTIATE_DEFAULT_TYPE_TMPLT(is_partially_propagable)
 
 }  //namespace dtl {
 
+template <typename Allocator>
+struct allocator_traits;
+
+namespace dtl {
+
+//True if allocator_traits<Allocator>::destroy(a, p) only calls the destructor of a T object: the
+//allocator has no destroy member, or it is std::allocator. Allocators whose destroy member only
+//calls the destructor (e.g. scoped_allocator_adaptor) specialize it.
+template<class Allocator, class T>
+struct allocator_destroy_is_destructor
+{
+   BOOST_STATIC_CONSTEXPR bool value =
+      !is_not_std_allocator<Allocator>::value ||
+      !has_member_function_callable_with_destroy<Allocator, T* const>::value;
+};
+
+#if !defined(BOOST_NO_CXX11_NOEXCEPT)
+
+#if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
+//True if allocator_traits<Allocator>::destroy(a, p) can not throw: a.destroy(p) is noexcept or,
+//without a destroy member, the destructor of T is noexcept.
+template<class Allocator, class T, bool = has_member_function_callable_with_destroy<Allocator, T* const>::value>
+struct is_nothrow_allocator_destroy
+{
+   BOOST_STATIC_CONSTEXPR bool value = noexcept(boost::move_detail::declval<Allocator&>().destroy(boost::move_detail::declval<T*>()));
+};
+
+template<class Allocator, class T>
+struct is_nothrow_allocator_destroy<Allocator, T, false>
+{
+   BOOST_STATIC_CONSTEXPR bool value = noexcept(boost::move_detail::declval<T&>().~T());
+};
+
+#if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
+#pragma GCC diagnostic pop
+#endif
+
+#endif   //#if !defined(BOOST_NO_CXX11_NOEXCEPT)
+
+//True if allocator_traits<Allocator>::destroy(a, p) does nothing for a T object: T is trivially
+//destructible and destroy only calls the destructor.
+template<class Allocator, class T>
+struct is_trivially_alloc_destructible
+{
+   BOOST_STATIC_CONSTEXPR bool value = is_trivially_destructible<T>::value &&
+      allocator_destroy_is_destructor<Allocator, T>::value;
+};
+
+//Destroys *p with allocator_traits<Allocator>::destroy at the end of the scope, unless it is released.
+//If is_trivially_alloc_destructible, it does nothing, so no exception handling code is generated.
+template< class Allocator, class T
+        , bool = is_trivially_alloc_destructible<Allocator, T>::value >
+class scoped_alloc_object_destructor
+{
+   Allocator &ma;
+   T *mp;
+   scoped_alloc_object_destructor(const scoped_alloc_object_destructor &);
+   scoped_alloc_object_destructor &operator=(const scoped_alloc_object_destructor &);
+
+   public:
+   BOOST_CONTAINER_FORCEINLINE scoped_alloc_object_destructor(Allocator &a, T *p)
+      : ma(a), mp(p)
+   {}
+
+   BOOST_CONTAINER_FORCEINLINE ~scoped_alloc_object_destructor()
+   {  if(mp) allocator_traits<Allocator>::destroy(ma, mp);  }
+
+   BOOST_CONTAINER_FORCEINLINE void release()
+   {  mp = 0;  }
+};
+
+template<class Allocator, class T>
+class scoped_alloc_object_destructor<Allocator, T, true>
+{
+   public:
+   BOOST_CONTAINER_FORCEINLINE scoped_alloc_object_destructor(Allocator &, T *)
+   {}
+
+   BOOST_CONTAINER_FORCEINLINE void release()
+   {}
+};
+
+}  //namespace dtl {
+
 #endif   //#ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
 
 //! The class template allocator_traits supplies a uniform interface to all allocator types.
@@ -261,8 +371,17 @@ struct allocator_traits
 {
    //allocator_type
    typedef Allocator allocator_type;
-   //value_type
+   #if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
+   #pragma GCC diagnostic push
+   #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+   #endif
+
+   //value_type (std::allocator<void>::value_type is deprecated since C++17)
    typedef typename allocator_type::value_type value_type;
+
+   #if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
+   #pragma GCC diagnostic pop
+   #endif
 
    #if defined(BOOST_CONTAINER_DOXYGEN_INVOKED)
       //! Allocator::pointer if such a type exists; otherwise, value_type*
@@ -418,6 +537,7 @@ struct allocator_traits
 
    //! <b>Returns</b>: <code>a.allocate(n)</code>
    //!
+   BOOST_CONTAINER_NODISCARD
    inline static pointer allocate(Allocator &a, size_type n)
    {  return a.allocate(n);  }
 
@@ -429,6 +549,7 @@ struct allocator_traits
 
    //! <b>Effects</b>: calls <code>a.allocate(n, p)</code> if that call is well-formed;
    //! otherwise, invokes <code>a.allocate(n)</code>
+   BOOST_CONTAINER_NODISCARD
    inline static pointer allocate(Allocator &a, size_type n, const_void_pointer p)
    {
       const bool value = boost::container::dtl::
@@ -440,8 +561,11 @@ struct allocator_traits
 
    //! <b>Effects</b>: calls <code>a.destroy(p)</code> if that call is well-formed;
    //! otherwise, invokes <code>p->~T()</code>.
+   //!
+   //! <b>Throws</b>: If the call throws. It is noexcept if the call is noexcept.
    template<class T>
-   inline static void destroy(Allocator &a, T*p) BOOST_NOEXCEPT_OR_NOTHROW
+   inline static void destroy(Allocator &a, T*p)
+      BOOST_NOEXCEPT_IF((dtl::is_nothrow_allocator_destroy<Allocator, T>::value))
    {
       typedef T* destroy_pointer;
       const bool value = boost::container::dtl::
@@ -453,9 +577,10 @@ struct allocator_traits
 
    //! <b>Returns</b>: <code>a.max_size()</code> if that expression is well-formed; otherwise,
    //! <code>numeric_limits<size_type>::max()</code>.
+   BOOST_CONTAINER_NODISCARD
    inline static size_type max_size(const Allocator &a) BOOST_NOEXCEPT_OR_NOTHROW
    {
-      const bool value = allocator_traits_detail::has_max_size<Allocator, size_type (Allocator::*)() const>::value;
+      const bool value = dtl::has_member_function_callable_with_max_size<const Allocator>::value;
       dtl::bool_<value> flag;
       return allocator_traits::priv_max_size(flag, a);
    }
@@ -464,15 +589,42 @@ struct allocator_traits
    //! otherwise, a.
    inline static BOOST_CONTAINER_DOC1ST(Allocator,
       typename dtl::if_c
-         < allocator_traits_detail::has_select_on_container_copy_construction<Allocator BOOST_MOVE_I Allocator (Allocator::*)() const>::value
+         < dtl::has_member_function_callable_with_select_on_container_copy_construction<const Allocator>::value
          BOOST_MOVE_I Allocator BOOST_MOVE_I const Allocator & >::type)
    select_on_container_copy_construction(const Allocator &a)
    {
-      const bool value = allocator_traits_detail::has_select_on_container_copy_construction
-         <Allocator, Allocator (Allocator::*)() const>::value;
+      const bool value = dtl::has_member_function_callable_with_select_on_container_copy_construction
+         <const Allocator>::value;
       dtl::bool_<value> flag;
       return allocator_traits::priv_select_on_container_copy_construction(flag, a);
    }
+
+   #ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
+   //! <b>Effects</b>: calls <code>a.construct(p)</code> if that call is well-formed;
+   //! otherwise, invokes <code>`placement new` (static_cast<void*>(p)) T()</code>
+   //! 
+   //! <b>Note</b>: Non-standard extension .
+   template <class T>
+   inline static void construct(Allocator & a, T* p, const value_init_t &)
+   {  allocator_traits::construct(a, p);  }
+
+   //! <b>Effects</b>: default-initializes the object: if T has a trivial default constructor,
+   //! invokes <code>`placement new` (static_cast<void*>(p)) T</code>, otherwise calls
+   //! <code>allocator_traits::construct(a, p)</code>.
+   //!
+   //! <b>Note</b>: Non-standard extension .
+   template <class T>
+   inline static void construct(Allocator & a, T* p, const default_init_t &)
+   {
+      //default_init_t is not passed to a.construct: an allocator that does not know it
+      //(for example, with an unconstrained variadic construct) would build T(default_init_t).
+      //Default and value initialization only differ for objects that are not initialized
+      //by a constructor, so only a trivial default constructor is not called through "a".
+      dtl::bool_<dtl::is_trivially_default_constructible<T>::value> flag;
+      allocator_traits::priv_construct_default_init(flag, a, p);
+   }
+
+   #endif
 
    #if !defined(BOOST_NO_CXX11_VARIADIC_TEMPLATES) || defined(BOOST_CONTAINER_DOXYGEN_INVOKED)
       //! <b>Effects</b>: calls <code>a.construct(p, std::forward<Args>(args)...)</code> if that call is well-formed;
@@ -497,15 +649,9 @@ struct allocator_traits
          (Allocator & a, Pair* p, try_emplace_t, BOOST_FWD_REF(KeyType) k, BOOST_FWD_REF(Args) ...args)
       {
          allocator_traits::construct(a, dtl::addressof(p->first), ::boost::forward<KeyType>(k));
-         BOOST_CONTAINER_TRY{
-            allocator_traits::construct(a, dtl::addressof(p->second), ::boost::forward<Args>(args)...);
-         }
-         BOOST_CONTAINER_CATCH(...) {
-            typedef typename Pair::first_type first_type;
-            dtl::addressof(p->first)->~first_type();
-            BOOST_CONTAINER_RETHROW
-         }
-         BOOST_CONTAINER_CATCH_END
+         dtl::scoped_alloc_object_destructor<Allocator, typename Pair::first_type> guard_first(a, dtl::addressof(p->first));
+         allocator_traits::construct(a, dtl::addressof(p->second), ::boost::forward<Args>(args)...);
+         guard_first.release();
       }
    #endif
 
@@ -527,8 +673,18 @@ struct allocator_traits
 
    #if !defined(BOOST_CONTAINER_DOXYGEN_INVOKED)
    private:
+   #if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
+   #pragma GCC diagnostic push
+   #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+   #endif
+
+   //std::allocator<T>::allocate(n, hint) is deprecated since C++17
    inline static pointer priv_allocate(dtl::true_type, Allocator &a, size_type n, const_void_pointer p)
    {  return a.allocate(n, p);  }
+
+   #if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
+   #pragma GCC diagnostic pop
+   #endif
 
    inline static pointer priv_allocate(dtl::false_type, Allocator &a, size_type n, const_void_pointer)
    {  return a.allocate(n);  }
@@ -539,15 +695,19 @@ struct allocator_traits
    #endif
 
    template<class T>
-   inline static void priv_destroy(dtl::true_type, Allocator &a, T* p) BOOST_NOEXCEPT_OR_NOTHROW
+   inline static void priv_destroy(dtl::true_type, Allocator &a, T* p)
+      BOOST_NOEXCEPT_IF((dtl::is_nothrow_allocator_destroy<Allocator, T>::value))
    {  a.destroy(p);  }
 
    #if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
    #pragma GCC diagnostic pop
    #endif
 
+   //The noexcept condition is computed in a class template: MSVC 14.2 rejects "p->~T()" in the
+   //noexcept specification of a function template when T is a pointer type (error C2301/C2325).
    template<class T>
-   inline static void priv_destroy(dtl::false_type, Allocator &, T* p) BOOST_NOEXCEPT_OR_NOTHROW
+   inline static void priv_destroy(dtl::false_type, Allocator &, T* p)
+      BOOST_NOEXCEPT_IF((dtl::is_nothrow_allocator_destroy<Allocator, T>::value))
    {  p->~T(); (void)p;  }
 
    #if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
@@ -587,15 +747,9 @@ struct allocator_traits
          priv_construct(dtl::true_type, Allocator &a, T *p, try_emplace_t, BOOST_FWD_REF(KeyType) k, BOOST_FWD_REF(Args) ...args)
       {
          a.construct(dtl::addressof(p->first), ::boost::forward<KeyType>(k));
-         BOOST_CONTAINER_TRY{
-            a.construct(dtl::addressof(p->second), ::boost::forward<Args>(args)...);
-         }
-         BOOST_CONTAINER_CATCH(...) {
-            typedef typename T::first_type first_type;
-            dtl::addressof(p->first)->~first_type();
-            BOOST_CONTAINER_RETHROW
-         }
-         BOOST_CONTAINER_CATCH_END
+         dtl::scoped_alloc_object_destructor<Allocator, typename T::first_type> guard_first(a, dtl::addressof(p->first));
+         a.construct(dtl::addressof(p->second), ::boost::forward<Args>(args)...);
+         guard_first.release();
       }
 
       template<class T, class ...Args>
@@ -627,15 +781,9 @@ struct allocator_traits
          construct(Allocator &a, T *p, try_emplace_t, BOOST_FWD_REF(KeyType) k BOOST_MOVE_I##N BOOST_MOVE_UREF##N)\
       {\
          allocator_traits::construct(a, dtl::addressof(p->first), ::boost::forward<KeyType>(k));\
-         BOOST_CONTAINER_TRY{\
-            allocator_traits::construct(a, dtl::addressof(p->second) BOOST_MOVE_I##N BOOST_MOVE_FWD##N);\
-         }\
-         BOOST_CONTAINER_CATCH(...) {\
-            typedef typename T::first_type first_type;\
-            dtl::addressof(p->first)->~first_type();\
-            BOOST_CONTAINER_RETHROW\
-         }\
-         BOOST_CONTAINER_CATCH_END\
+         dtl::scoped_alloc_object_destructor<Allocator, typename T::first_type> guard_first(a, dtl::addressof(p->first));\
+         allocator_traits::construct(a, dtl::addressof(p->second) BOOST_MOVE_I##N BOOST_MOVE_FWD##N);\
+         guard_first.release();\
       }\
       \
       //
@@ -666,8 +814,12 @@ struct allocator_traits
 
 
    template<class T>
-   inline static void priv_construct(dtl::false_type, Allocator &, T *p, const ::boost::container::default_init_t&)
+   inline static void priv_construct_default_init(dtl::true_type, Allocator &, T *p)
    {  ::new((void*)p, boost_container_new_t()) T; }
+
+   template<class T>
+   inline static void priv_construct_default_init(dtl::false_type, Allocator &a, T *p)
+   {  allocator_traits::construct(a, p);  }
 
    inline static bool priv_storage_is_unpropagable(dtl::true_type, const Allocator &a, pointer p)
    {  return a.storage_is_unpropagable(p);  }
@@ -686,10 +838,73 @@ struct allocator_traits
 
 #if !defined(BOOST_CONTAINER_DOXYGEN_INVOKED)
 
+//! Obtains the allocator type used by a container from the allocator
+//! template argument. If \c AllocatorOrVoid is \c void, yields
+//! \c new_allocator<T>. If \c AllocatorOrVoid::value_type is \c void,
+//! yields the allocator rebound to \c T via \c portable_rebind_alloc.
+//! Otherwise, yields \c AllocatorOrVoid unchanged.
+//!
+//! portable_rebind_alloc is only formed when value_type is void (partial
+//! specialization). Eager if_c would break allocators that are not
+//! pointer_rebind-able (e.g. static_storage_allocator).
+//!
+//! The default argument must not form AllocatorOrVoid::value_type when
+//! AllocatorOrVoid is void: GCC 7 instantiates real_allocator's primary
+//! template (and thus this default) while forming hub's initializer_list
+//! constructor / C++17 deduction guides.
+
+#if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
+namespace dtl {
+
+template<class A, bool = is_same<A, void>::value>
+struct is_void_value_type
+{
+   BOOST_STATIC_CONSTEXPR bool value = is_same<typename A::value_type, void>::value;
+};
+
+template<class A>
+struct is_void_value_type<A, true>
+{
+   BOOST_STATIC_CONSTEXPR bool value = false;
+};
+
+}  //namespace dtl {
+
+template
+   < class T
+   , class AllocatorOrVoid
+   , bool = dtl::is_void_value_type<AllocatorOrVoid>::value
+   >
+struct real_allocator_rebind
+{
+   typedef AllocatorOrVoid type;
+};
+
+template<class T, class AllocatorOrVoid>
+struct real_allocator_rebind<T, AllocatorOrVoid, true>
+{
+   typedef typename allocator_traits<AllocatorOrVoid>::template
+      portable_rebind_alloc<T>::type type;
+};
+
+template<class T>
+struct real_allocator_rebind<T, void>
+{
+   typedef new_allocator<T> type;
+};
+
+#if defined(BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED)
+#pragma GCC diagnostic pop
+#endif
+
 template<class T, class AllocatorOrVoid>
 struct real_allocator
 {
-   typedef AllocatorOrVoid type;
+   typedef typename real_allocator_rebind<T, AllocatorOrVoid>::type type;
 };
 
 template<class T>

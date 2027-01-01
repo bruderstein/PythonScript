@@ -231,7 +231,7 @@
    //
 
    #define BOOST_MOVE_BASE(BASE_TYPE, ARG) \
-      ::boost::move((BASE_TYPE&)(ARG))
+      ::boost::move(static_cast<BASE_TYPE&>(ARG))
    //
 
    #define BOOST_MOVE_TO_LV(ARG) \
@@ -445,7 +445,7 @@
          REF
       //
 
-   #else //!defined(BOOST_MOVE_MSVC_AUTO_MOVE_RETURN_BUG) || defined(BOOST_MOVE_DOXYGEN_INVOKED)
+   #else // !defined(BOOST_MOVE_MSVC_AUTO_MOVE_RETURN_BUG) || defined(BOOST_MOVE_DOXYGEN_INVOKED)
 
       #include <boost/move/detail/meta_utils_core.hpp>
 
@@ -461,13 +461,21 @@
          return x;
       }
 
+      template <class T>
+      struct move_return_rvalue
+      {  typedef T&& type;  };
+
+      template <class T>
+      struct move_return_rvalue<T&>
+      {  typedef T&& type;  };
+
       template <class Ret, class T>
       BOOST_MOVE_FORCEINLINE typename ::boost::move_detail::enable_if_c
          < !::boost::move_detail::is_lvalue_reference<Ret>::value
-         , Ret && >::type
+         , typename move_return_rvalue<T>::type >::type
             move_return(T&& t) BOOST_NOEXCEPT
       {
-         return static_cast< Ret&& >(t);
+         return static_cast< typename move_return_rvalue<T>::type >(t);
       }
 
       }  //namespace move_detail {
@@ -477,7 +485,7 @@
          boost::move_detail::move_return< RET_TYPE >(REF)
       //
 
-   #endif   //!defined(BOOST_MOVE_MSVC_AUTO_MOVE_RETURN_BUG) || defined(BOOST_MOVE_DOXYGEN_INVOKED)
+   #endif   // !defined(BOOST_MOVE_MSVC_AUTO_MOVE_RETURN_BUG) || defined(BOOST_MOVE_DOXYGEN_INVOKED)
 
    //!This macro is used to achieve portable optimal move constructors.
    //!
@@ -487,7 +495,7 @@
    //!In C++11 compilers the cast from a rvalue reference of a derived type to a rvalue reference of
    //!a base type is implicit.
    #define BOOST_MOVE_BASE(BASE_TYPE, ARG) \
-      ::boost::move((BASE_TYPE&)(ARG))
+      ::boost::move(static_cast<BASE_TYPE&>(ARG))
    //
 
    //!This macro is used to achieve portable optimal move constructors.
@@ -501,12 +509,14 @@
    #define BOOST_MOVE_TO_LV(ARG) ARG
    //
 
+   /// @cond
    namespace boost {
    namespace move_detail {
 
    template< class T> struct forward_type { typedef T type; };
 
    }}
+   /// @endcond
 
 #endif   //BOOST_NO_CXX11_RVALUE_REFERENCES
 

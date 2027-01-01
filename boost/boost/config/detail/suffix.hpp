@@ -1097,7 +1097,7 @@ namespace std{ using ::type_info; }
 #if __has_attribute(nodiscard)
 # define BOOST_ATTRIBUTE_NODISCARD [[nodiscard]]
 #endif
-#if __has_attribute(no_unique_address)
+#if __has_attribute(no_unique_address)  && !defined(BOOST_ATTRIBUTE_NO_UNIQUE_ADDRESS)
 # define BOOST_ATTRIBUTE_NO_UNIQUE_ADDRESS [[no_unique_address]]
 #endif
 #elif defined(__has_cpp_attribute)
@@ -1105,7 +1105,7 @@ namespace std{ using ::type_info; }
 #if __has_cpp_attribute(nodiscard) && !(defined(__clang__) && (__cplusplus < 201703L)) && !(defined(__GNUC__) && (__cplusplus < 201100))
 # define BOOST_ATTRIBUTE_NODISCARD [[nodiscard]]
 #endif
-#if __has_cpp_attribute(no_unique_address) && !(defined(__GNUC__) && (__cplusplus < 201100))
+#if __has_cpp_attribute(no_unique_address) && !(defined(__GNUC__) && (__cplusplus < 201100)) && !defined(BOOST_ATTRIBUTE_NO_UNIQUE_ADDRESS)
 # define BOOST_ATTRIBUTE_NO_UNIQUE_ADDRESS [[no_unique_address]]
 #endif
 #endif
@@ -1297,6 +1297,55 @@ namespace std{ using ::type_info; }
 #endif
 #endif
 
+#if (!defined(__has_include) || (BOOST_CXX_VERSION < 202400L))
+#  define BOOST_NO_CXX26_HDR_CONTRACTS
+#  define BOOST_NO_CXX26_HDR_DEBUGGING
+#  define BOOST_NO_CXX26_HDR_HAZARD_POINTER
+#  define BOOST_NO_CXX26_HDR_HIVE
+#  define BOOST_NO_CXX26_HDR_INPLACE_VECTOR
+#  define BOOST_NO_CXX26_HDR_LINALG
+#  define BOOST_NO_CXX26_HDR_RCU
+#  define BOOST_NO_CXX26_HDR_SIMD
+#  define BOOST_NO_CXX26_HDR_TEXT_ENCODING
+#else
+#if (!__has_include(<contracts>) || !defined(__cpp_lib_contracts) || (__cpp_lib_contracts < 202502L)) && !defined(BOOST_NO_CXX26_HDR_CONTRACTS)
+#  define BOOST_NO_CXX26_HDR_CONTRACTS
+#endif
+#if (!__has_include(<debugging>) || !defined(__cpp_lib_debugging) || (__cpp_lib_debugging < 202311L)) && !defined(BOOST_NO_CXX26_HDR_DEBUGGING)
+#  define BOOST_NO_CXX26_HDR_DEBUGGING
+#endif
+#if (!__has_include(<hazard_pointer>) || !defined(__cpp_lib_hazard_pointer) || (__cpp_lib_hazard_pointer < 202306L)) && !defined(BOOST_NO_CXX26_HDR_HAZARD_POINTER)
+#  define BOOST_NO_CXX26_HDR_HAZARD_POINTER
+#endif
+#if (!__has_include(<hive>) || !defined(__cpp_lib_hive  ) || (__cpp_lib_hive  < 202502L)) && !defined(BOOST_NO_CXX26_HDR_HIVE)
+#  define BOOST_NO_CXX26_HDR_HIVE
+#endif
+#if (!__has_include(<inplace_vector>) || !defined(__cpp_lib_inplace_vector  ) || (__cpp_lib_inplace_vector < 202406L)) && !defined(BOOST_NO_CXX26_HDR_INPLACE_VECTOR)
+#  define BOOST_NO_CXX26_HDR_INPLACE_VECTOR
+#endif
+#if (!__has_include(<linalg>) || !defined(__cpp_lib_linalg) || (__cpp_lib_linalg < 202311L)) && !defined(BOOST_NO_CXX26_HDR_LINALG)
+#  define BOOST_NO_CXX26_HDR_LINALG
+#endif
+#if (!__has_include(<rcu>) || !defined(__cpp_lib_rcu) || (__cpp_lib_rcu < 202306L)) && !defined(BOOST_NO_CXX26_HDR_RCU)
+#  define BOOST_NO_CXX26_HDR_RCU
+#endif
+#if (!__has_include(<simd>) || !defined(__cpp_lib_simd) || (__cpp_lib_simd < 202411L)) && !defined(BOOST_NO_CXX26_HDR_SIMD)
+#  define BOOST_NO_CXX26_HDR_SIMD
+#endif
+#if (!__has_include(<text_encoding>) || !defined(__cpp_lib_text_encoding) || (__cpp_lib_text_encoding < 202306L)) && !defined(BOOST_NO_CXX26_HDR_TEXT_ENCODING)
+#  define BOOST_NO_CXX26_HDR_TEXT_ENCODING
+#endif
+#endif
+
+#if BOOST_CXX_VERSION >= 202400L
+// deprecated in C++23 removed in 26:
+#  define BOOST_NO_CXX11_HDR_CODECVT
+#endif
+
+#if !defined(__cpp_char8_t) || (__cpp_char8_t < 201811)
+#  define BOOST_NO_CXX20_CHAR8_T
+#endif
+
 #if defined(__cplusplus) && defined(__has_include)
 #if !__has_include(<version>)
 #  define BOOST_NO_CXX20_HDR_VERSION
@@ -1314,6 +1363,13 @@ namespace std{ using ::type_info; }
 #endif
 #elif !defined(__cpp_deduction_guides) || (__cpp_deduction_guides < 201606)
 #  define BOOST_NO_CXX17_DEDUCTION_GUIDES
+#endif
+
+// Generic __builtin_launder intrinsic in case it's not detected by the compiler file
+#if !defined(BOOST_HAS_BUILTIN_LAUNDER) && defined(__has_builtin)
+#  if __has_builtin(__builtin_launder)
+#    define BOOST_HAS_BUILTIN_LAUNDER
+#  endif
 #endif
 
 //

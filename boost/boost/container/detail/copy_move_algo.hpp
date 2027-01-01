@@ -52,29 +52,72 @@
 //GCC 12 seems a bit confused about array access error with small_vector
 #  if defined(BOOST_GCC) && (BOOST_GCC >= 110000)
 #     pragma GCC diagnostic ignored "-Wstringop-overread"
+#  endif
+//GCC 10 reports a spurious -Wstringop-overflow on vector reallocation: once
+//uninitialized_move_and_insert_alloc is inlined it cannot prove that the tail
+//range [pos, last) is empty for a push_back, so the one-past-the-end 'pos' of
+//the old buffer is diagnosed as a source region of size 0. Cf. GCC PR100366.
+#  if defined(BOOST_GCC) && (BOOST_GCC >= 100000)
 #     pragma GCC diagnostic ignored "-Wstringop-overflow"
 #  endif
 #  pragma GCC diagnostic ignored "-Warray-bounds"
+//GCC reports a spurious -Wnonnull on memmove/memset once empty-container
+//insert paths are inlined: the call is on a dead branch, but the compiler
+//still sees a null buffer pointer.
+#  pragma GCC diagnostic ignored "-Wnonnull"
 #endif
 
 namespace boost {
 namespace container {
 namespace dtl {
 
+//Destroys the objects in [b, e) with allocator_traits<Allocator>::destroy at the end of the scope,
+//unless it is released. e is a reference: the guard follows the end of a range under construction.
+//If is_trivially_alloc_destructible, it does nothing, so no exception handling code is generated.
+template< class Allocator, class F
+        , bool = is_trivially_alloc_destructible
+            <Allocator, typename iterator_traits<F>::value_type>::value >
+class scoped_alloc_range_destructor
+{
+   Allocator &ma;
+   F mb;
+   const F &me;
+   scoped_alloc_range_destructor(const scoped_alloc_range_destructor &);
+   scoped_alloc_range_destructor &operator=(const scoped_alloc_range_destructor &);
+
+   public:
+   BOOST_CONTAINER_FORCEINLINE scoped_alloc_range_destructor(Allocator &a, F b, const F &e)
+      : ma(a), mb(b), me(e)
+   {}
+
+   BOOST_CONTAINER_FORCEINLINE ~scoped_alloc_range_destructor()
+   {
+      for (; mb != me; ++mb){
+         allocator_traits<Allocator>::destroy(ma, boost::movelib::iterator_to_raw_pointer(mb));
+      }
+   }
+
+   BOOST_CONTAINER_FORCEINLINE void release()
+   {  mb = me;  }
+};
+
+template<class Allocator, class F>
+class scoped_alloc_range_destructor<Allocator, F, true>
+{
+   public:
+   BOOST_CONTAINER_FORCEINLINE scoped_alloc_range_destructor(Allocator &, F, const F &)
+   {}
+
+   BOOST_CONTAINER_FORCEINLINE void release()
+   {}
+};
+
+//Raw pointers and iterators that use boost::movelib::contiguous_iterator_tag
+//(e.g. vec_iterator) or std::contiguous_iterator_tag as iterator_concept
 template<class I>
 struct are_elements_contiguous
 {
-   BOOST_STATIC_CONSTEXPR bool value = false;
-};
-
-/////////////////////////
-//    raw pointers
-/////////////////////////
-
-template<class T>
-struct are_elements_contiguous<T*>
-{
-   BOOST_STATIC_CONSTEXPR bool value = true;
+   BOOST_STATIC_CONSTEXPR bool value = boost::movelib::is_contiguous_iterator<I>::value;
 };
 
 /////////////////////////
@@ -87,14 +130,6 @@ struct are_elements_contiguous< ::boost::move_iterator<It> >
 {};
 
 }  //namespace dtl {
-
-/////////////////////////
-//    predeclarations
-/////////////////////////
-
-template <class Pointer, bool IsConst>
-class vec_iterator;
-
 }  //namespace container {
 
 namespace interprocess {
@@ -107,17 +142,6 @@ class offset_ptr;
 namespace container {
 
 namespace dtl {
-
-/////////////////////////
-//vector_[const_]iterator
-/////////////////////////
-
-template <class Pointer, bool IsConst>
-struct are_elements_contiguous<boost::container::vec_iterator<Pointer, IsConst> >
-{
-   BOOST_STATIC_CONSTEXPR bool value = true;
-};
-
 
 /////////////////////////
 //    offset_ptr
@@ -140,20 +164,67 @@ struct are_contiguous_and_same
       >
 {};
 
+//A move_iterator gives rvalues, so the elements are moved, not copied
+template<class I>
+struct is_move_iterator
+{
+   BOOST_STATIC_CONSTEXPR bool value = false;
+};
+
+template<class It>
+struct is_move_iterator< ::boost::move_iterator<It> >
+{
+   BOOST_STATIC_CONSTEXPR bool value = true;
+};
+
+//The move operations of the elements decide if the moves can be done with
+//memmove: a type with trivial copy operations can have a user move constructor
+//or move assignment.
 template <typename I, typename O>
-struct is_memtransfer_copy_assignable
+struct is_memtransfer_move_assignable
    : boost::move_detail::and_
       < are_contiguous_and_same<I, O>
-      , dtl::is_trivially_copy_assignable< typename ::boost::container::iter_value<I>::type >
+      , dtl::is_trivially_move_assignable< typename ::boost::container::iter_value<I>::type >
       >
 {};
 
 template <typename I, typename O>
-struct is_memtransfer_copy_constructible
+struct is_memtransfer_move_constructible
    : boost::move_detail::and_
       < are_contiguous_and_same<I, O>
-      , dtl::is_trivially_copy_constructible< typename ::boost::container::iter_value<I>::type >
+      , dtl::is_trivially_move_constructible< typename ::boost::container::iter_value<I>::type >
       >
+{};
+
+//A swap is done with a move construction and two move assignments
+template <typename I, typename O>
+struct is_memtransfer_swappable
+   : boost::move_detail::and_
+      < is_memtransfer_move_assignable<I, O>
+      , is_memtransfer_move_constructible<I, O>
+      >
+{};
+
+template <typename I, typename O>
+struct is_memtransfer_copy_assignable
+   : if_c< is_move_iterator<I>::value
+         , is_memtransfer_move_assignable<I, O>
+         , boost::move_detail::and_
+            < are_contiguous_and_same<I, O>
+            , dtl::is_trivially_copy_assignable< typename ::boost::container::iter_value<I>::type >
+            >
+         >::type
+{};
+
+template <typename I, typename O>
+struct is_memtransfer_copy_constructible
+   : if_c< is_move_iterator<I>::value
+         , is_memtransfer_move_constructible<I, O>
+         , boost::move_detail::and_
+            < are_contiguous_and_same<I, O>
+            , dtl::is_trivially_copy_constructible< typename ::boost::container::iter_value<I>::type >
+            >
+         >::type
 {};
 
 template <typename I, typename O, typename R>
@@ -174,6 +245,26 @@ struct enable_if_memtransfer_copy_assignable
 template <typename I, typename O, typename R>
 struct disable_if_memtransfer_copy_assignable
    : disable_if<dtl::is_memtransfer_copy_assignable<I, O>, R>
+{};
+
+template <typename I, typename O, typename R>
+struct enable_if_memtransfer_move_constructible
+   : enable_if<dtl::is_memtransfer_move_constructible<I, O>, R>
+{};
+
+template <typename I, typename O, typename R>
+struct disable_if_memtransfer_move_constructible
+   : disable_if<dtl::is_memtransfer_move_constructible<I, O>, R>
+{};
+
+template <typename I, typename O, typename R>
+struct enable_if_memtransfer_move_assignable
+   : enable_if<dtl::is_memtransfer_move_assignable<I, O>, R>
+{};
+
+template <typename I, typename O, typename R>
+struct disable_if_memtransfer_move_assignable
+   : disable_if<dtl::is_memtransfer_move_assignable<I, O>, R>
 {};
 
 template <class T>
@@ -223,11 +314,13 @@ inline F memmove(I f, I l, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {
    typedef typename boost::container::iter_value<I>::type      value_type;
    typedef typename boost::container::iterator_traits<F>::difference_type r_difference_type;
-   value_type *const dest_raw = boost::movelib::iterator_to_raw_pointer(r);
-   const value_type *const beg_raw = boost::movelib::iterator_to_raw_pointer(f);
-   const value_type *const end_raw = boost::movelib::iterator_to_raw_pointer(l);
-   if(BOOST_LIKELY(beg_raw != end_raw && dest_raw && beg_raw)){
-      const std::size_t n = std::size_t(end_raw - beg_raw)   ;
+   //Don't convert past-the-end iterators to raw pointers: iterators with
+   //debug checks (e.g. std::vector's) assert in operator->
+   if(BOOST_LIKELY(f != l)){
+      value_type *const dest_raw = boost::movelib::iterator_to_raw_pointer(r);
+      const value_type *const beg_raw = boost::movelib::iterator_to_raw_pointer(f);
+      BOOST_ASSERT(dest_raw && beg_raw);
+      const std::size_t n = boost::container::iterator_udistance(f, l);
       std::memmove(reinterpret_cast<void *>(dest_raw), beg_raw, sizeof(value_type)*n);
       r += static_cast<r_difference_type>(n);
    }
@@ -244,8 +337,8 @@ inline F memmove_n(I f, std::size_t n, F r) BOOST_NOEXCEPT_OR_NOTHROW
    if(BOOST_LIKELY(n != 0)){
       void *dst = boost::movelib::iterator_to_raw_pointer(r);
       const void *src = boost::movelib::iterator_to_raw_pointer(f);
-      if (dst && src)
-         std::memmove(dst, src, sizeof(value_type)*n);
+      BOOST_ASSERT(dst && src);
+      std::memmove(dst, src, sizeof(value_type)*n);
       r += static_cast<r_difference_type>(n);
    }
 
@@ -262,8 +355,8 @@ inline I memmove_n_source(I f, std::size_t n, F r) BOOST_NOEXCEPT_OR_NOTHROW
       typedef typename boost::container::iterator_traits<I>::difference_type i_difference_type;
       void *dst = boost::movelib::iterator_to_raw_pointer(r);
       const void *src = boost::movelib::iterator_to_raw_pointer(f);
-      if (dst && src)
-         std::memmove(dst, src, sizeof(value_type)*n);
+      BOOST_ASSERT(dst && src);
+      std::memmove(dst, src, sizeof(value_type)*n);
       f += static_cast<i_difference_type>(n);
    }
    return f;
@@ -281,8 +374,8 @@ inline I memmove_n_source_dest(I f, std::size_t n, F &r) BOOST_NOEXCEPT_OR_NOTHR
    if(BOOST_LIKELY(n != 0)){
       void *dst = boost::movelib::iterator_to_raw_pointer(r);
       const void *src = boost::movelib::iterator_to_raw_pointer(f);
-      if (dst && src)
-         std::memmove(dst, src, sizeof(value_type)*n);
+      BOOST_ASSERT(dst && src);
+      std::memmove(dst, src, sizeof(value_type)*n);
       f += i_difference_type(n);
       r += f_difference_type(n);
    }
@@ -348,23 +441,16 @@ template
    <typename Allocator,
     typename I, // I models InputIterator
     typename F> // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_constructible<I, F, F>::type
+inline typename dtl::disable_if_memtransfer_move_constructible<I, F, F>::type
    uninitialized_move_alloc(Allocator &a, I f, I l, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (f != l) {
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), boost::move(*f));
-         ++f; ++r;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   while (f != l) {
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), boost::move(*f));
+      ++f; ++r;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
    return r;
 }
 
@@ -372,7 +458,7 @@ template
    <typename Allocator,
     typename I, // I models InputIterator
     typename F> // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_constructible<I, F, F>::type
+inline typename dtl::enable_if_memtransfer_move_constructible<I, F, F>::type
    uninitialized_move_alloc(Allocator &, I f, I l, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {  return dtl::memmove(f, l, r); }
 
@@ -393,24 +479,17 @@ template
    <typename Allocator,
     typename I, // I models InputIterator
     typename F> // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_constructible<I, F, F>::type
+inline typename dtl::disable_if_memtransfer_move_constructible<I, F, F>::type
    uninitialized_move_alloc_n(Allocator &a, I f, std::size_t n, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (n) {
-         --n;
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), boost::move(*f));
-         ++f; ++r;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   while (n) {
+      --n;
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), boost::move(*f));
+      ++f; ++r;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
    return r;
 }
 
@@ -418,7 +497,7 @@ template
    <typename Allocator,
     typename I, // I models InputIterator
     typename F> // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_constructible<I, F, F>::type
+inline typename dtl::enable_if_memtransfer_move_constructible<I, F, F>::type
    uninitialized_move_alloc_n(Allocator &, I f, std::size_t n, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {  return dtl::memmove_n(f, n, r); }
 
@@ -439,24 +518,17 @@ template
    <typename Allocator,
     typename I, // I models InputIterator
     typename F> // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_constructible<I, F, I>::type
+inline typename dtl::disable_if_memtransfer_move_constructible<I, F, I>::type
    uninitialized_move_alloc_n_source(Allocator &a, I f, std::size_t n, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (n) {
-         --n;
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), boost::move(*f));
-         ++f; ++r;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   while (n) {
+      --n;
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), boost::move(*f));
+      ++f; ++r;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
    return f;
 }
 
@@ -464,7 +536,7 @@ template
    <typename Allocator,
     typename I, // I models InputIterator
     typename F> // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_constructible<I, F, I>::type
+inline typename dtl::enable_if_memtransfer_move_constructible<I, F, I>::type
    uninitialized_move_alloc_n_source(Allocator &, I f, std::size_t n, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {  return dtl::memmove_n_source(f, n, r); }
 
@@ -488,20 +560,13 @@ template
 inline typename dtl::disable_if_memtransfer_copy_constructible<I, F, F>::type
    uninitialized_copy_alloc(Allocator &a, I f, I l, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (f != l) {
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), *f);
-         ++f; ++r;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   while (f != l) {
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), *f);
+      ++f; ++r;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
    return r;
 }
 
@@ -533,21 +598,25 @@ template
 inline typename dtl::disable_if_memtransfer_copy_constructible<I, F, F>::type
    uninitialized_copy_alloc_n(Allocator &a, I f, std::size_t n, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (n) {
-         --n;
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), *f);
-         ++f; ++r;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   //GCC's value-range analysis issues a spurious -Wmaybe-uninitialized here
+   //when this copy-construct loop is inlined into a fixed-capacity container's
+   //(e.g. static_vector) copy constructor after a near-end single-element
+   //insert: it cannot prove the just-built trailing slot is initialized.
+#if defined(BOOST_GCC) && (BOOST_GCC >= 40700)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+   while (n) {
+      --n;
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), *f);
+      ++f; ++r;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+#if defined(BOOST_GCC) && (BOOST_GCC >= 40700)
+#pragma GCC diagnostic pop
+#endif
+   rollback.release();
    return r;
 }
 
@@ -579,20 +648,13 @@ template
 inline typename dtl::disable_if_memtransfer_copy_constructible<I, F, I>::type
    uninitialized_copy_alloc_n_source(Allocator &a, I f, std::size_t n, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (n) {
-         boost::container::construct_in_place(a, boost::movelib::iterator_to_raw_pointer(r), f);
-         ++f; ++r; --n;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   while (n) {
+      boost::container::construct_in_place(a, boost::movelib::iterator_to_raw_pointer(r), f);
+      ++f; ++r; --n;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
    return f;
 }
 
@@ -623,21 +685,14 @@ template
 inline typename dtl::disable_if_memzero_initializable<F, F>::type
    uninitialized_value_init_alloc_n(Allocator &a, std::size_t n, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (n) {
-         --n;
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r));
-         ++r;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   while (n) {
+      --n;
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r));
+      ++r;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
    return r;
 }
 
@@ -651,7 +706,9 @@ inline typename dtl::enable_if_memzero_initializable<F, F>::type
    typedef typename boost::container::iterator_traits<F>::difference_type r_difference_type;
 
    if (BOOST_LIKELY(n != 0)){
-      std::memset((void*)boost::movelib::iterator_to_raw_pointer(r), 0, sizeof(value_type)*n);
+      void *const dst = (void*)boost::movelib::iterator_to_raw_pointer(r);
+      BOOST_ASSERT(dst);
+      std::memset(dst, 0, sizeof(value_type)*n);
       r += static_cast<r_difference_type>(n);
    }
    return r;
@@ -675,21 +732,14 @@ template
     typename F> // F models ForwardIterator
 inline F uninitialized_default_init_alloc_n(Allocator &a, std::size_t n, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (n) {
-         --n;
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), default_init);
-         ++r;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   while (n) {
+      --n;
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), default_init);
+      ++r;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
    return r;
 }
 
@@ -712,20 +762,13 @@ template
     typename T>
 inline void uninitialized_fill_alloc(Allocator &a, F f, F l, const T &t)
 {
-   F back = f;
-   BOOST_CONTAINER_TRY{
-      while (f != l) {
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(f), t);
-         ++f;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, f, f);
+   while (f != l) {
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(f), t);
+      ++f;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != l; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
 }
 
 
@@ -748,21 +791,14 @@ template
     typename F> // F models ForwardIterator
 inline F uninitialized_fill_alloc_n(Allocator &a, const T &v, std::size_t n, F r)
 {
-   F back = r;
-   BOOST_CONTAINER_TRY{
-      while (n) {
-         --n;
-         allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), v);
-         ++r;
-      }
+   //Destroys the constructed objects if a construction throws
+   dtl::scoped_alloc_range_destructor<Allocator, F> rollback(a, r, r);
+   while (n) {
+      --n;
+      allocator_traits<Allocator>::construct(a, boost::movelib::iterator_to_raw_pointer(r), v);
+      ++r;
    }
-   BOOST_CONTAINER_CATCH(...){
-      for (; back != r; ++back){
-         allocator_traits<Allocator>::destroy(a, boost::movelib::iterator_to_raw_pointer(back));
-      }
-      BOOST_CONTAINER_RETHROW;
-   }
-   BOOST_CONTAINER_CATCH_END
+   rollback.release();
    return r;
 }
 
@@ -882,7 +918,7 @@ inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, I>::type
 template
 <typename I,   // I models InputIterator
 typename F>   // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, F>::type
+inline typename dtl::disable_if_memtransfer_move_assignable<I, F, F>::type
    move(I f, I l, F r)
 {
    while (f != l) {
@@ -895,7 +931,7 @@ inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, F>::type
 template
 <typename I,   // I models InputIterator
 typename F>   // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, F>::type
+inline typename dtl::enable_if_memtransfer_move_assignable<I, F, F>::type
    move(I f, I l, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {  return dtl::memmove(f, l, r); }
 
@@ -908,7 +944,7 @@ inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, F>::type
 template
 <typename I,   // I models InputIterator
 typename F>   // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, F>::type
+inline typename dtl::disable_if_memtransfer_move_assignable<I, F, F>::type
    move_n(I f, std::size_t n, F r)
 {
    while (n) {
@@ -922,7 +958,7 @@ inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, F>::type
 template
 <typename I,   // I models InputIterator
 typename F>   // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, F>::type
+inline typename dtl::enable_if_memtransfer_move_assignable<I, F, F>::type
    move_n(I f, std::size_t n, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {  return dtl::memmove_n(f, n, r); }
 
@@ -935,7 +971,7 @@ inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, F>::type
 template
 <typename I,   // I models BidirectionalIterator
 typename F>    // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, F>::type
+inline typename dtl::disable_if_memtransfer_move_assignable<I, F, F>::type
    move_backward(I f, I l, F r)
 {
    while (f != l) {
@@ -948,14 +984,17 @@ inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, F>::type
 template
 <typename I,   // I models InputIterator
 typename F>   // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, F>::type
+inline typename dtl::enable_if_memtransfer_move_assignable<I, F, F>::type
    move_backward(I f, I l, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {
    typedef typename boost::container::iter_value<I>::type value_type;
    const std::size_t n = boost::container::iterator_udistance(f, l);
    if (BOOST_LIKELY(n != 0)){
       r -= n;
-      std::memmove(reinterpret_cast<void *>((boost::movelib::iterator_to_raw_pointer)(r)), (boost::movelib::iterator_to_raw_pointer)(f), sizeof(value_type)*n);
+      void *const dst = (boost::movelib::iterator_to_raw_pointer)(r);
+      const void *const src = (boost::movelib::iterator_to_raw_pointer)(f);
+      BOOST_ASSERT(dst && src);
+      std::memmove(dst, src, sizeof(value_type)*n);
    }
    return r;
 }
@@ -969,7 +1008,7 @@ inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, F>::type
 template
 <typename I,   // I models BidirectionalIterator
 typename F>    // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, F>::type
+inline typename dtl::disable_if_memtransfer_move_assignable<I, F, F>::type
    move_backward_n(I l, std::size_t n, F r)
 {
    while (n) {
@@ -983,15 +1022,17 @@ inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, F>::type
 template
 <typename I,   // I models InputIterator
 typename F>   // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, F>::type
+inline typename dtl::enable_if_memtransfer_move_assignable<I, F, F>::type
    move_backward_n(I l, std::size_t n, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {
    typedef typename boost::container::iter_value<I>::type value_type;
    if (BOOST_LIKELY(n != 0)){
       r -= n;
-      std::memmove (reinterpret_cast<void *>((boost::movelib::iterator_to_raw_pointer)(r))
-                  , reinterpret_cast<const void *>((boost::movelib::iterator_to_raw_pointer)(l) - n)
-                  , sizeof(value_type)*n);
+      l -= n;  //l can be a past-the-end iterator, don't convert it to a raw pointer
+      void *const dst = (boost::movelib::iterator_to_raw_pointer)(r);
+      const void *const src = (boost::movelib::iterator_to_raw_pointer)(l);
+      BOOST_ASSERT(dst && src);
+      std::memmove(dst, src, sizeof(value_type)*n);
    }
    return r;
 }
@@ -1005,7 +1046,7 @@ inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, F>::type
 template
 <typename I,   // I models BidirectionalIterator
 typename F>    // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, I>::type
+inline typename dtl::disable_if_memtransfer_move_assignable<I, F, I>::type
    move_backward_n_source(I l, std::size_t n, F r)
 {
    while (n) {
@@ -1019,7 +1060,7 @@ inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, I>::type
 template
 <typename I,   // I models InputIterator
 typename F>   // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, I>::type
+inline typename dtl::enable_if_memtransfer_move_assignable<I, F, I>::type
    move_backward_n_source(I l, std::size_t n, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {
    typedef typename boost::container::iter_value<I>::type value_type;
@@ -1027,9 +1068,10 @@ inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, I>::type
    if (BOOST_LIKELY(n != 0)){
       r -= n;
       l -= n;
-      std::memmove( reinterpret_cast<void *>((boost::movelib::iterator_to_raw_pointer)(r))
-                  , l
-                  , sizeof(value_type)*n);
+      void *const dst = (boost::movelib::iterator_to_raw_pointer)(r);
+      const void *const src = (boost::movelib::iterator_to_raw_pointer)(l);
+      BOOST_ASSERT(dst && src);
+      std::memmove(dst, src, sizeof(value_type)*n);
    }
    return l;
 }
@@ -1044,7 +1086,7 @@ inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, I>::type
 template
 <typename I    // I models InputIterator
 ,typename F>   // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, I>::type
+inline typename dtl::disable_if_memtransfer_move_assignable<I, F, I>::type
    move_n_source_dest(I f, std::size_t n, F &r)
 {
    while (n) {
@@ -1058,7 +1100,7 @@ inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, I>::type
 template
 <typename I    // I models InputIterator
 ,typename F>   // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, I>::type
+inline typename dtl::enable_if_memtransfer_move_assignable<I, F, I>::type
    move_n_source_dest(I f, std::size_t n, F &r) BOOST_NOEXCEPT_OR_NOTHROW
 {  return dtl::memmove_n_source_dest(f, n, r); }
 
@@ -1071,7 +1113,7 @@ inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, I>::type
 template
 <typename I    // I models InputIterator
 ,typename F>   // F models ForwardIterator
-inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, I>::type
+inline typename dtl::disable_if_memtransfer_move_assignable<I, F, I>::type
    move_n_source(I f, std::size_t n, F r)
 {
    while (n) {
@@ -1085,7 +1127,7 @@ inline typename dtl::disable_if_memtransfer_copy_assignable<I, F, I>::type
 template
 <typename I    // I models InputIterator
 ,typename F>   // F models ForwardIterator
-inline typename dtl::enable_if_memtransfer_copy_assignable<I, F, I>::type
+inline typename dtl::enable_if_memtransfer_move_assignable<I, F, I>::type
    move_n_source(I f, std::size_t n, F r) BOOST_NOEXCEPT_OR_NOTHROW
 {  return dtl::memmove_n_source(f, n, r); }
 
@@ -1165,7 +1207,7 @@ template
    ,typename F // F models ForwardIterator
    ,typename G // G models ForwardIterator
    >
-inline typename dtl::disable_if_memtransfer_copy_assignable<F, G, void>::type
+inline typename dtl::disable_if_c<dtl::is_memtransfer_swappable<F, G>::value, void>::type
    deep_swap_alloc_n( Allocator &a, F short_range_f, std::size_t  n_i, G large_range_f, std::size_t n_j)
 {
    std::size_t n = 0;
@@ -1185,7 +1227,7 @@ template
    ,typename G // G models ForwardIterator
    >
 inline typename dtl::enable_if_c
-   < dtl::is_memtransfer_copy_assignable<F, G>::value && (MaxTmpBytes <= DeepSwapAllocNMaxStorage) && false
+   < dtl::is_memtransfer_swappable<F, G>::value && (MaxTmpBytes <= DeepSwapAllocNMaxStorage) && false
    , void>::type
    deep_swap_alloc_n( Allocator &a, F short_range_f, std::size_t n_i, G large_range_f, std::size_t n_j)
 {
@@ -1214,7 +1256,7 @@ template
    ,typename G // G models ForwardIterator
    >
 inline typename dtl::enable_if_c
-   < dtl::is_memtransfer_copy_assignable<F, G>::value && true//(MaxTmpBytes > DeepSwapAllocNMaxStorage)
+   < dtl::is_memtransfer_swappable<F, G>::value && true//(MaxTmpBytes > DeepSwapAllocNMaxStorage)
    , void>::type
    deep_swap_alloc_n( Allocator &a, F short_range_f, std::size_t n_i, G large_range_f, std::size_t n_j)
 {
@@ -1363,20 +1405,18 @@ void uninitialized_move_and_insert_alloc
 {
    typedef typename array_destructor<Allocator>::type array_destructor_t;
 
-   //Anti-exception rollbacks
-   array_destructor_t new_values_destroyer(d_first, d_first, a);
-
-   //Initialize with [begin(), pos) old buffer
-   //the start of the new buffer
-   O d_last = ::boost::container::uninitialized_move_alloc(a, first, pos, d_first);
-   new_values_destroyer.set_end(d_last);
-   //Initialize new objects, starting from previous point
-   insertion_proxy.uninitialized_copy_n_and_update(a, d_last, n);
-   d_last += n;
-   new_values_destroyer.set_end(d_last);
-   //Initialize from the rest of the old buffer,
-   //starting from previous point
-   (void) ::boost::container::uninitialized_move_alloc(a, pos, last, d_last);
+   //Construct the new objects first: if this throws, the old buffer is not changed.
+   //The new objects can also refer to old elements that are not yet moved.
+   O const d_new = d_first + iterator_udistance(first, pos);
+   array_destructor_t new_values_destroyer(d_new, d_new, a);
+   insertion_proxy.uninitialized_copy_n_and_update(a, d_new, n);
+   O const d_new_end = d_new + n;
+   new_values_destroyer.set_end(d_new_end);
+   //Move [first, pos) of the old buffer before the new objects
+   (void) ::boost::container::uninitialized_move_alloc(a, first, pos, d_first);
+   new_values_destroyer.set_begin(d_first);
+   //Move [pos, last) of the old buffer after the new objects
+   (void) ::boost::container::uninitialized_move_alloc(a, pos, last, d_new_end);
    //All construction successful, disable rollbacks
    new_values_destroyer.release();
 }
@@ -1448,6 +1488,7 @@ typename dtl::disable_if_c<dtl::is_single_value_proxy<InsertionProxy>::value, vo
       array_destructor_t on_exception(first -n, aux, a);
       //Copy to the beginning of the unallocated zone the last new elements (the gap is closed).
       insertion_proxy.uninitialized_copy_n_and_update(a, aux, std::size_t(n - elems_before));
+      on_exception.set_end(first);
       insertion_proxy.copy_n_and_update(a, first, elems_before);
       on_exception.release();
    }
@@ -1619,7 +1660,7 @@ void expand_backward_forward_and_insert_alloc_move_backward
          //Old values destroyed automatically with "old_values_destroyer"
          //when "old_values_destroyer" goes out of scope unless the have trivial
          //destructor after move.
-         if(trivial_dctr_after_move)
+         BOOST_IF_CONSTEXPR(trivial_dctr_after_move)
             old_values_destroyer.release();
       }
       //raw_before is so big that divides old_end
@@ -1649,7 +1690,7 @@ void expand_backward_forward_and_insert_alloc_move_backward
             remaining_pos = ::boost::container::move_forward_overlapping(remaining_pos, old_finish, old_start);
             (void)remaining_pos;
             //Once moved, avoid calling the destructors if trivial after move
-            if(!trivial_dctr_after_move) {
+            BOOST_IF_CONSTEXPR(!trivial_dctr_after_move) {
                boost::container::destroy_alloc(a, remaining_pos, old_finish);
             }
          }
@@ -1720,7 +1761,7 @@ void expand_backward_forward_and_insert_alloc_move_backward
             B const new_first(make_iterator_uadvance(next, new_1st_range));
             B const p = ::boost::container::move_forward_overlapping(pos, old_finish, new_first);
             (void)p;
-            if(!trivial_dctr_after_move)
+            BOOST_IF_CONSTEXPR(!trivial_dctr_after_move)
                boost::container::destroy_alloc(a, p, old_finish);
          }
       }
@@ -1771,7 +1812,7 @@ void expand_backward_forward_and_insert_alloc_move_backward
                               //trivial_dctr_after_move is true
             //Destroy remaining moved elements from old_end except if they
             //have trivial destructor after being moved
-            if(!trivial_dctr_after_move) {
+            BOOST_IF_CONSTEXPR(!trivial_dctr_after_move) {
                boost::container::destroy_alloc(a, move_end, old_finish);
             }
          }
@@ -1922,7 +1963,7 @@ inline void expand_backward_forward_and_insert_alloc_move_forward
          //Old values destroyed automatically with "old_values_destroyer"
          //when "old_values_destroyer" goes out of scope unless the have trivial
          //destructor after move.
-         if(trivial_dctr_after_move)
+         BOOST_IF_CONSTEXPR(trivial_dctr_after_move)
             old_values_destroyer.release();
       }
       //raw_before is so big that divides old_end
@@ -1948,7 +1989,7 @@ inline void expand_backward_forward_and_insert_alloc_move_forward
          BOOST_ASSERT(old_start != old_finish);
          boost::container::move_backward_overlapping(old_start, pre_pos_raw, old_finish);
          old_values_destroyer.release();
-         if (!trivial_dctr_after_move) {
+         BOOST_IF_CONSTEXPR(!trivial_dctr_after_move) {
             boost::container::destroy_alloc(a, old_start, new_start);
          }
       }
@@ -1980,14 +2021,14 @@ inline void expand_backward_forward_and_insert_alloc_move_forward
          insertion_proxy.copy_n_and_update(a, new_rng_start, rest_new);
          insertion_proxy.uninitialized_copy_n_and_update(a, old_finish, mid_n);
          new_values_destroyer.release();
-         old_values_destroyer.increment_size_backwards(raw_after);
+         old_values_destroyer.increment_size(raw_after);
          //Displace old_end, but make sure data has to be moved
          p = ::boost::container::move_backward_overlapping(old_start, pos, new_rng_start);
 
          //Destroy remaining moved elements from old_begin except if they
          //have trivial destructor after being moved
          old_values_destroyer.release();
-         if (!trivial_dctr_after_move) {
+         BOOST_IF_CONSTEXPR(!trivial_dctr_after_move) {
             boost::container::destroy_alloc(a, old_start, p);
          }
       }
@@ -2004,7 +2045,7 @@ inline void expand_backward_forward_and_insert_alloc_move_forward
          const B old_end_pivot = old_finish - raw_after;
          ::boost::container::uninitialized_move_alloc_n(a, old_end_pivot, raw_after, old_finish);
          //The buffer is all constructed
-         old_values_destroyer.increment_size_backwards(raw_after);
+         old_values_destroyer.increment_size(raw_after);
 
          //Now copy the first part of old_end overwriting itself
          B const new_end_pos = ::boost::container::move_backward_overlapping(pos, old_end_pivot, old_finish);
@@ -2014,9 +2055,8 @@ inline void expand_backward_forward_and_insert_alloc_move_forward
          insertion_proxy.copy_n_and_update(a, new_beg_pos, n);
          B const p = ::boost::container::move_backward_overlapping(old_start, pos, new_beg_pos);
          old_values_destroyer.release();
-
-         if (!trivial_dctr_after_move) {
-            (void)p;
+         (void)p;
+         BOOST_IF_CONSTEXPR(!trivial_dctr_after_move) {
             boost::container::destroy_alloc(a, old_start, p);
          }
       }

@@ -64,17 +64,7 @@ struct disable_if_boost_tuple
    : boost::container::dtl::disable_if< is_boost_tuple<Tuple> >
 {};
 
-template<class T>
-struct is_tuple_null
-{
-   BOOST_STATIC_CONSTEXPR bool value = false;
-};
-
-template<>
-struct is_tuple_null<boost::tuples::null_type>
-{
-   BOOST_STATIC_CONSTEXPR bool value = true;
-};
+//is_tuple_null and boost_tuple_null are defined in is_pair.hpp
 
 }  //namespace detail {
 
@@ -168,19 +158,26 @@ struct pair
       BOOST_CONTAINER_STATIC_ASSERT((sizeof(std::pair<T1, T2>) == sizeof(pair<T1, T2>)));
    }
 
-   //pair copy assignment
+   //Defaulted: keeps pair trivially copyable (passed in registers)
+   #if !defined(BOOST_NO_CXX11_DEFAULTED_FUNCTIONS)
+   pair(const pair& x) = default;
+   #else
    pair(const pair& x)
       : first(x.first), second(x.second)
    {
       BOOST_CONTAINER_STATIC_ASSERT((sizeof(std::pair<T1, T2>) == sizeof(pair<T1, T2>)));
    }
+   #endif
 
-   //pair move constructor
+   #if !defined(BOOST_NO_CXX11_DEFAULTED_MOVES)
+   pair(pair&& p) = default;
+   #else
    pair(BOOST_RV_REF(pair) p)
       : first(::boost::move(BOOST_MOVE_TO_LV(p).first)), second(::boost::move(BOOST_MOVE_TO_LV(p).second))
    {
       BOOST_CONTAINER_STATIC_ASSERT((sizeof(std::pair<T1, T2>) == sizeof(pair<T1, T2>)));
    }
+   #endif
 
    template <class D, class S>
    pair(const pair<D, S> &p)
@@ -262,15 +259,18 @@ struct pair
 
    #endif   //BOOST_NO_CXX11_VARIADIC_TEMPLATES
 
-   //piecewise construction from boost::tuple
+   //piecewise construction from boost::tuple. The null_type padding is written as the
+   //dependent "typename pair_impl::boost_tuple_null<BoostTuple>::type" so that deduction
+   //fails (SFINAE) instead of hard-erroring when std::tuple binds to BoostTuple in C++17,
+   //see boost_tuple_null in is_pair.hpp and https://github.com/boostorg/container/issues/335
    #define BOOST_PAIR_PIECEWISE_CONSTRUCT_BOOST_TUPLE_CODE(N,M)\
    template< template<class, class, class, class, class, class, class, class, class, class> class BoostTuple \
             BOOST_MOVE_I_IF(BOOST_MOVE_OR(N,M)) BOOST_MOVE_CLASS##N BOOST_MOVE_I_IF(BOOST_MOVE_AND(N,M)) BOOST_MOVE_CLASSQ##M > \
    pair( piecewise_construct_t\
-       , BoostTuple<BOOST_MOVE_TARG##N  BOOST_MOVE_I##N BOOST_MOVE_REPEAT(BOOST_MOVE_SUB(10,N),::boost::tuples::null_type)> p\
-       , BoostTuple<BOOST_MOVE_TARGQ##M BOOST_MOVE_I##M BOOST_MOVE_REPEAT(BOOST_MOVE_SUB(10,M),::boost::tuples::null_type)> q\
+       , BoostTuple<BOOST_MOVE_TARG##N  BOOST_MOVE_I##N BOOST_MOVE_REPEAT(BOOST_MOVE_SUB(10,N),typename pair_impl::boost_tuple_null<BoostTuple>::type)> p\
+       , BoostTuple<BOOST_MOVE_TARGQ##M BOOST_MOVE_I##M BOOST_MOVE_REPEAT(BOOST_MOVE_SUB(10,M),typename pair_impl::boost_tuple_null<BoostTuple>::type)> q\
        , typename dtl::enable_if_c\
-         < pair_impl::is_boost_tuple< BoostTuple<BOOST_MOVE_TARG##N  BOOST_MOVE_I##N BOOST_MOVE_REPEAT(BOOST_MOVE_SUB(10,N),::boost::tuples::null_type)> >::value &&\
+         < pair_impl::is_boost_tuple< BoostTuple<BOOST_MOVE_TARG##N  BOOST_MOVE_I##N BOOST_MOVE_REPEAT(BOOST_MOVE_SUB(10,N),typename pair_impl::boost_tuple_null<BoostTuple>::type)> >::value &&\
            !(pair_impl::is_tuple_null<BOOST_MOVE_LAST_TARG##N>::value || pair_impl::is_tuple_null<BOOST_MOVE_LAST_TARGQ##M>::value) \
          >::type* = 0\
        )\
@@ -360,24 +360,55 @@ struct pair
       #undef BOOST_PAIR_PIECEWISE_CONSTRUCT_MSVC2012_TUPLE_MAX_IT
    #endif
 
-   //pair copy assignment
+   //Defaulted: keeps pair trivially copyable (passed in registers)
+   #if defined(BOOST_CONTAINER_HAS_CONDITIONALLY_TRIVIAL_SPECIAL_MEMBERS)
+   //With a reference member the defaulted assignments are deleted, so
+   //user-provided ones assign through the references
+   static constexpr bool has_reference_member =
+      ::boost::move_detail::is_reference<T1>::value || ::boost::move_detail::is_reference<T2>::value;
+
+   pair& operator=(const pair& p) requires(!has_reference_member) = default;
+
+   pair& operator=(const pair& p) requires(has_reference_member)
+   {
+      first  = p.first;
+      second = p.second;
+      return *this;
+   }
+   #elif !defined(BOOST_NO_CXX11_DEFAULTED_FUNCTIONS)
+   pair& operator=(const pair& p) = default;
+   #else
    pair& operator=(BOOST_COPY_ASSIGN_REF(pair) p)
    {
       first  = p.first;
       second = p.second;
       return *this;
    }
+   #endif
 
-   //pair move assignment
+   #if defined(BOOST_CONTAINER_HAS_CONDITIONALLY_TRIVIAL_SPECIAL_MEMBERS)
+   pair& operator=(pair&& p) requires(!has_reference_member) = default;
+
+   pair& operator=(pair&& p) requires(has_reference_member)
+   {
+      first  = ::boost::forward<T1>(p.first);
+      second = ::boost::forward<T2>(p.second);
+      return *this;
+   }
+   #elif !defined(BOOST_NO_CXX11_DEFAULTED_MOVES)
+   pair& operator=(pair&& p) = default;
+   #else
    pair& operator=(BOOST_RV_REF(pair) p)
    {
       first  = ::boost::move(BOOST_MOVE_TO_LV(p).first);
       second = ::boost::move(BOOST_MOVE_TO_LV(p).second);
       return *this;
    }
+   #endif
 
+   //Disabled only when both types match (the non-template operators are used)
    template <class D, class S>
-   typename ::boost::container::dtl::disable_if_or
+   typename ::boost::container::dtl::disable_if_and
       < pair &
       , ::boost::container::dtl::is_same<T1, D>
       , ::boost::container::dtl::is_same<T2, S>
@@ -390,7 +421,7 @@ struct pair
    }
 
    template <class D, class S>
-   typename ::boost::container::dtl::disable_if_or
+   typename ::boost::container::dtl::disable_if_and
       < pair &
       , ::boost::container::dtl::is_same<T1, D>
       , ::boost::container::dtl::is_same<T2, S>
@@ -500,27 +531,11 @@ struct is_class_or_union< ::boost::container::dtl::pair<T1, T2> >
    BOOST_STATIC_CONSTEXPR bool value = true;
 };
 
-template <class T1, class T2>
-struct is_class_or_union< std::pair<T1, T2> >
-//This specialization is needed to avoid instantiation of pair in
-//is_class, and allow recursive maps.
-{
-   BOOST_STATIC_CONSTEXPR bool value = true;
-};
-
 template<class T>
 struct is_union;
 
 template <class T1, class T2>
 struct is_union< ::boost::container::dtl::pair<T1, T2> >
-//This specialization is needed to avoid instantiation of pair in
-//is_class, and allow recursive maps.
-{
-   BOOST_STATIC_CONSTEXPR bool value = false;
-};
-
-template <class T1, class T2>
-struct is_union< std::pair<T1, T2> >
 //This specialization is needed to avoid instantiation of pair in
 //is_class, and allow recursive maps.
 {
@@ -538,107 +553,32 @@ struct is_class< ::boost::container::dtl::pair<T1, T2> >
    BOOST_STATIC_CONSTEXPR bool value = true;
 };
 
-template <class T1, class T2>
-struct is_class< std::pair<T1, T2> >
-//This specialization is needed to avoid instantiation of pair in
-//is_class, and allow recursive maps.
-{
-   BOOST_STATIC_CONSTEXPR bool value = true;
-};
-
-
-//Triviality of pair
-
-//
-// is_trivially_copy_assignable
-//
-
-template<class T>
-struct is_trivially_copy_assignable;
+//Triviality of dtl::pair, uses the std::pair specializations
+//defined in Boost.Move.
 
 template<class A, class B>
 struct is_trivially_copy_assignable<boost::container::dtl::pair<A,B> >
-{
-   BOOST_STATIC_CONSTEXPR bool value = boost::move_detail::is_trivially_copy_assignable<A>::value &&
-                                       boost::move_detail::is_trivially_copy_assignable<B>::value;
-};
-
-template<class A, class B>
-struct is_trivially_copy_assignable<std::pair<A,B> >
-   : is_trivially_copy_assignable<boost::container::dtl::pair<A,B> >
+   : boost::move_detail::is_trivially_copy_assignable<std::pair<A,B> >
 {};
-
-//
-// is_trivially_move_assignable
-//
-
-template<class T>
-struct is_trivially_move_assignable;
 
 template<class A, class B>
 struct is_trivially_move_assignable<boost::container::dtl::pair<A,B> >
-{
-   BOOST_STATIC_CONSTEXPR bool value = boost::move_detail::is_trivially_move_assignable<A>::value &&
-                                       boost::move_detail::is_trivially_move_assignable<B>::value;
-};
-
-template<class A, class B>
-struct is_trivially_move_assignable<std::pair<A,B> >
-   : is_trivially_move_assignable<boost::container::dtl::pair<A,B> >
+   : boost::move_detail::is_trivially_move_assignable<std::pair<A,B> >
 {};
-
-
-//
-// is_trivially_copy_constructible
-//
-
-template<class T>
-struct is_trivially_copy_constructible;
 
 template<class A, class B>
 struct is_trivially_copy_constructible<boost::container::dtl::pair<A,B> >
-{
-   BOOST_STATIC_CONSTEXPR bool value = boost::move_detail::is_trivially_copy_constructible<A>::value &&
-                                       boost::move_detail::is_trivially_copy_constructible<B>::value;
-};
-
-template<class A, class B>
-struct is_trivially_copy_constructible<std::pair<A,B> >
-   : is_trivially_copy_constructible<boost::container::dtl::pair<A,B> >
+   : boost::move_detail::is_trivially_copy_constructible<std::pair<A,B> >
 {};
-
-//
-// is_trivially_move_constructible
-//
-
-template<class T>
-struct is_trivially_move_constructible;
 
 template<class A, class B>
 struct is_trivially_move_constructible<boost::container::dtl::pair<A,B> >
-{
-   BOOST_STATIC_CONSTEXPR bool value = boost::move_detail::is_trivially_move_constructible<A>::value &&
-                                       boost::move_detail::is_trivially_move_constructible<B>::value;
-};
-
-template<class A, class B>
-struct is_trivially_move_constructible<std::pair<A,B> >
-   : is_trivially_move_constructible<boost::container::dtl::pair<A,B> >
+   : boost::move_detail::is_trivially_move_constructible<std::pair<A,B> >
 {};
-
-template<class T>
-struct is_trivially_destructible;
 
 template<class A, class B>
 struct is_trivially_destructible<boost::container::dtl::pair<A,B> >
-{
-   BOOST_STATIC_CONSTEXPR bool value = boost::move_detail::is_trivially_destructible<A>::value &&
-                                       boost::move_detail::is_trivially_destructible<B>::value;
-};
-
-template<class A, class B>
-struct is_trivially_destructible<std::pair<A,B> >
-   : is_trivially_destructible<boost::container::dtl::pair<A,B> >
+   : boost::move_detail::is_trivially_destructible<std::pair<A,B> >
 {};
 
 }  //namespace move_detail{
@@ -652,11 +592,6 @@ struct has_trivial_destructor_after_move<boost::container::dtl::pair<A,B> >
    BOOST_STATIC_CONSTEXPR bool value = boost::has_trivial_destructor_after_move<A>::value &&
                                        boost::has_trivial_destructor_after_move<B>::value;
 };
-
-template<class A, class B>
-struct has_trivial_destructor_after_move<std::pair<A,B> >
-   : has_trivial_destructor_after_move<boost::container::dtl::pair<A,B> >
-{};
 
 }  //namespace boost {
 

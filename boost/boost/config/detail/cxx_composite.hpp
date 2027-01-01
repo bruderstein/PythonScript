@@ -1,4 +1,4 @@
-//  This file was automatically generated on Fri Oct 13 19:09:38 2023
+//  This file was automatically generated on Mon Aug 17 12:06:15 2026
 //  by libs/config/tools/generate.cpp
 //  Copyright John Maddock 2002-21.
 //  Use, modification and distribution are subject to the 
@@ -180,11 +180,13 @@
    || defined(BOOST_NO_CXX17_ITERATOR_TRAITS)\
    || defined(BOOST_NO_CXX17_STD_APPLY)\
    || defined(BOOST_NO_CXX17_STD_INVOKE)\
+   || defined(BOOST_NO_CXX17_STD_LAUNDER)\
    || defined(BOOST_NO_CXX17_STRUCTURED_BINDINGS)
 #    define BOOST_NO_CXX17
 #endif
 
 #if defined(BOOST_NO_CXX17)\
+   || defined(BOOST_NO_CXX20_CHAR8_T)\
    || defined(BOOST_NO_CXX20_HDR_BARRIER)\
    || defined(BOOST_NO_CXX20_HDR_BIT)\
    || defined(BOOST_NO_CXX20_HDR_COMPARE)\
@@ -214,5 +216,18 @@
    || defined(BOOST_NO_CXX23_HDR_STACKTRACE)\
    || defined(BOOST_NO_CXX23_HDR_STDFLOAT)
 #    define BOOST_NO_CXX23
+#endif
+
+#if defined(BOOST_NO_CXX23)\
+   || defined(BOOST_NO_CXX26_HDR_CONTRACTS)\
+   || defined(BOOST_NO_CXX26_HDR_DEBUGGING)\
+   || defined(BOOST_NO_CXX26_HDR_HAZARD_POINTER)\
+   || defined(BOOST_NO_CXX26_HDR_HIVE)\
+   || defined(BOOST_NO_CXX26_HDR_INPLACE_VECTOR)\
+   || defined(BOOST_NO_CXX26_HDR_LINALG)\
+   || defined(BOOST_NO_CXX26_HDR_RCU)\
+   || defined(BOOST_NO_CXX26_HDR_SIMD)\
+   || defined(BOOST_NO_CXX26_HDR_TEXT_ENCODING)
+#    define BOOST_NO_CXX26
 #endif
 

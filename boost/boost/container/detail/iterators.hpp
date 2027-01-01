@@ -248,10 +248,11 @@ class value_init_construct_iterator
 
    //This pseudo-iterator's dereference operations have no sense since value is not
    //constructed until ::boost::container::construct_in_place is called.
-   //So comment them to catch bad uses
-   //const T& operator*() const;
+   // 
    //const T& operator[](difference_type) const;
    //const T* operator->() const;
+   inline const value_init_t& operator*() const
+   {  return value_init;  }
 
    private:
    std::size_t  m_num;
@@ -393,116 +394,6 @@ class default_init_construct_iterator
 };
 
 
-template <class T>
-class repeat_iterator
-  : public ::boost::container::iterator
-      <std::random_access_iterator_tag, T, std::ptrdiff_t, T*, T&>
-{
-   typedef repeat_iterator<T> this_type;
-   public:
-   inline explicit repeat_iterator(T &ref, std::size_t range_size)
-      :  m_ptr(&ref), m_num(range_size){}
-
-   //Constructors
-   inline repeat_iterator()
-      :  m_ptr(0), m_num(0){}
-
-   inline this_type& operator++()
-   { increment();   return *this;   }
-
-   inline this_type operator++(int)
-   {
-      this_type result (*this);
-      increment();
-      return result;
-   }
-
-   inline this_type& operator--()
-   { increment();   return *this;   }
-
-   inline this_type operator--(int)
-   {
-      this_type result (*this);
-      increment();
-      return result;
-   }
-
-   inline friend bool operator== (const this_type& i, const this_type& i2)
-   { return i.equal(i2); }
-
-   inline friend bool operator!= (const this_type& i, const this_type& i2)
-   { return !(i == i2); }
-
-   inline friend bool operator< (const this_type& i, const this_type& i2)
-   { return i.less(i2); }
-
-   inline friend bool operator> (const this_type& i, const this_type& i2)
-   { return i2 < i; }
-
-   inline friend bool operator<= (const this_type& i, const this_type& i2)
-   { return !(i > i2); }
-
-   inline friend bool operator>= (const this_type& i, const this_type& i2)
-   { return !(i < i2); }
-
-   inline friend std::ptrdiff_t operator- (const this_type& i, const this_type& i2)
-   { return i2.distance_to(i); }
-
-   //Arithmetic
-   inline this_type& operator+=(std::ptrdiff_t off)
-   {  this->advance(off); return *this;   }
-
-   inline this_type operator+(std::ptrdiff_t off) const
-   {
-      this_type other(*this);
-      other.advance(off);
-      return other;
-   }
-
-   inline friend this_type operator+(std::ptrdiff_t off, const this_type& right)
-   {  return right + off; }
-
-   inline this_type& operator-=(std::ptrdiff_t off)
-   {  this->advance(-off); return *this;   }
-
-   inline this_type operator-(std::ptrdiff_t off) const
-   {  return *this + (-off);  }
-
-   inline T& operator*() const
-   { return dereference(); }
-
-   inline T& operator[] (std::ptrdiff_t ) const
-   { return dereference(); }
-
-   inline T *operator->() const
-   { return &(dereference()); }
-
-   private:
-   T *         m_ptr;
-   std::size_t m_num;
-
-   inline void increment()
-   { --m_num; }
-
-   inline void decrement()
-   { ++m_num; }
-
-   inline bool equal(const this_type &other) const
-   {  return m_num == other.m_num;   }
-
-   inline bool less(const this_type &other) const
-   {  return other.m_num < m_num;   }
-
-   inline T & dereference() const
-   { return *m_ptr; }
-
-   inline void advance(std::ptrdiff_t n)
-   {  m_num = std::size_t(std::ptrdiff_t(m_num - n)); }
-
-   inline std::ptrdiff_t distance_to(const this_type &other)const
-   {  return std::ptrdiff_t(m_num - other.m_num);   }
-};
-
 template <class T, class EmplaceFunctor>
 class emplace_iterator
   : public ::boost::container::iterator
@@ -619,7 +510,7 @@ class emplace_iterator
    }
 
    inline void advance(difference_type n)
-   {  m_num -= n; }
+   {  m_num = std::size_t(difference_type(m_num) - n); }
 
    inline difference_type distance_to(const this_type &other)const
    {  return difference_type(m_num - other.m_num);   }
@@ -656,8 +547,7 @@ struct emplace_functor
    inline void inplace_impl(DestIt dest, const dtl::index_tuple<IdxPack...>&)
    {
       typedef typename boost::container::iterator_traits<DestIt>::value_type value_type;
-      value_type && tmp= value_type(::boost::forward<Args>(dtl::get<IdxPack>(args_))...);
-      *dest = ::boost::move(tmp);
+      *dest = value_type(::boost::forward<Args>(dtl::get<IdxPack>(args_))...);
    }
 
    dtl::tuple<Args&...> args_;
@@ -843,16 +733,10 @@ class iterator_from_iiterator
       : m_iit(iit)
    {}
 
-   inline iterator_from_iiterator(const iterator_from_iiterator& other) BOOST_NOEXCEPT_OR_NOTHROW
-      :  m_iit(other.get())
-   {}
-
+   //Implicit copy operations: keeps the iterator trivially copyable (passed in registers)
    inline iterator_from_iiterator(const nonconst_iterator& other) BOOST_NOEXCEPT_OR_NOTHROW
       :  m_iit(other.get())
    {}
-
-   inline iterator_from_iiterator& operator=(const iterator_from_iiterator& other) BOOST_NOEXCEPT_OR_NOTHROW
-   {  m_iit = other.get(); return *this;  }
 
    inline iterator_from_iiterator& operator++() BOOST_NOEXCEPT_OR_NOTHROW
    {  ++this->m_iit;   return *this;  }

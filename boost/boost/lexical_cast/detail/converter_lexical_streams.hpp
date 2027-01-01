@@ -1,6 +1,6 @@
 // Copyright Kevlin Henney, 2000-2005.
 // Copyright Alexander Nasonov, 2006-2010.
-// Copyright Antony Polukhin, 2011-2025.
+// Copyright Antony Polukhin, 2011-2026.
 //
 // Distributed under the Boost Software License, Version 1.0. (See
 // accompanying file LICENSE_1_0.txt or copy at
@@ -18,11 +18,15 @@
 #ifndef BOOST_LEXICAL_CAST_DETAIL_CONVERTER_LEXICAL_STREAMS_HPP
 #define BOOST_LEXICAL_CAST_DETAIL_CONVERTER_LEXICAL_STREAMS_HPP
 
+#include <boost/lexical_cast/detail/config.hpp>
+
+#if !defined(BOOST_USE_MODULES) || defined(BOOST_LEXICAL_CAST_INTERFACE_UNIT)
+
+#ifndef BOOST_LEXICAL_CAST_INTERFACE_UNIT
 #include <boost/config.hpp>
 #ifdef BOOST_HAS_PRAGMA_ONCE
 #   pragma once
 #endif
-
 
 #if defined(BOOST_NO_STRINGSTREAM) || defined(BOOST_NO_STD_WSTRING)
 #define BOOST_LCAST_NO_WCHAR_T
@@ -33,9 +37,8 @@
 #include <cstring>
 #include <cstdio>
 #include <type_traits>
+
 #include <boost/limits.hpp>
-#include <boost/detail/lcast_precision.hpp>
-#include <boost/lexical_cast/detail/type_traits.hpp>
 #include <boost/config/workaround.hpp>
 #include <boost/core/snprintf.hpp>
 
@@ -58,20 +61,27 @@
 #include <sstream>
 #endif
 
-#include <boost/lexical_cast/detail/buffer_view.hpp>
-#include <boost/lexical_cast/detail/lcast_char_constants.hpp>
-#include <boost/lexical_cast/detail/lcast_unsigned_converters.hpp>
-#include <boost/lexical_cast/detail/lcast_basic_unlockedbuf.hpp>
-#include <boost/lexical_cast/detail/inf_nan.hpp>
-
-#include <istream>
 
 #include <array>
+#ifndef BOOST_NO_CWCHAR
+#   include <cwchar>
+#endif
+#include <istream>
 
 #include <boost/container/container_fwd.hpp>
 #ifndef BOOST_NO_CWCHAR
 #   include <cwchar>
 #endif
+
+#endif  // #ifndef BOOST_LEXICAL_CAST_INTERFACE_UNIT
+
+#include <boost/lexical_cast/detail/buffer_view.hpp>
+#include <boost/lexical_cast/detail/lcast_char_constants.hpp>
+#include <boost/lexical_cast/detail/lcast_unsigned_converters.hpp>
+#include <boost/lexical_cast/detail/lcast_basic_unlockedbuf.hpp>
+#include <boost/lexical_cast/detail/inf_nan.hpp>
+#include <boost/lexical_cast/detail/lcast_precision.hpp>
+#include <boost/lexical_cast/detail/type_traits.hpp>
 
 // Forward declarations
 namespace boost {
@@ -85,6 +95,16 @@ namespace boost {
 }
 
 namespace boost { namespace detail { namespace lcast {
+
+    template <class C, class CharT>
+    using enable_if_compatible_char_t = typename std::enable_if<
+        std::is_same<const C, const CharT>::value || (
+            std::is_same<const char, const CharT>::value && (
+                std::is_same<const C, const unsigned char>::value ||
+                std::is_same<const C, const signed char>::value
+            )
+        ), bool
+    >::type;
 
     template <typename T>
     struct exact {
@@ -246,16 +266,6 @@ namespace boost { namespace detail { namespace lcast {
         }
 #endif
     public:
-        template <class C>
-        using enable_if_compatible_char_t = typename std::enable_if<
-            std::is_same<const C, const CharT>::value || (
-                std::is_same<const char, const CharT>::value && (
-                    std::is_same<const C, const unsigned char>::value ||
-                    std::is_same<const C, const signed char>::value
-                )
-            ), bool
-        >::type;
-
         template<class CharTraits, class Alloc>
         bool stream_in(lcast::exact<std::basic_string<CharT,CharTraits,Alloc>> x) noexcept {
             start = x.payload.data();
@@ -284,7 +294,7 @@ namespace boost { namespace detail { namespace lcast {
         }
 
         template <class C>
-        enable_if_compatible_char_t<C>
+        enable_if_compatible_char_t<C, CharT>
         stream_in(lcast::exact<boost::iterator_range<C*>> x) noexcept {
             auto buf = boost::conversion::detail::make_buffer_view(x.payload.begin(), x.payload.end());
             return stream_in(lcast::exact<decltype(buf)>{buf});
@@ -301,7 +311,7 @@ namespace boost { namespace detail { namespace lcast {
 #endif
 
         template <class Type>
-        enable_if_compatible_char_t<Type>
+        enable_if_compatible_char_t<Type, CharT>
                 stream_in(lcast::exact<Type*> x)                { return shl_char_array(reinterpret_cast<CharT const*>(x.payload)); }
 
         template <class Type>
@@ -324,20 +334,20 @@ namespace boost { namespace detail { namespace lcast {
         }
 
         template <class C, std::size_t N>
-        enable_if_compatible_char_t<C>
+        enable_if_compatible_char_t<C, CharT>
         stream_in(lcast::exact<boost::array<C, N>> x) noexcept {
             return shl_char_array_limited(reinterpret_cast<const CharT*>(x.payload.data()), N);
         }
 
         template <class C, std::size_t N>
-        enable_if_compatible_char_t<C>
+        enable_if_compatible_char_t<C, CharT>
         stream_in(lcast::exact<std::array<C, N>> x) noexcept {
             return shl_char_array_limited(reinterpret_cast<const CharT*>(x.payload.data()), N);
         }
 
 #ifndef BOOST_NO_CXX17_HDR_STRING_VIEW
         template <class C, class CharTraits>
-        enable_if_compatible_char_t<C>
+        enable_if_compatible_char_t<C, CharT>
         stream_in(lcast::exact<std::basic_string_view<C, CharTraits>> x) noexcept {
             start = reinterpret_cast<const CharT*>(x.payload.data());
             finish = start + x.payload.size();
@@ -345,7 +355,7 @@ namespace boost { namespace detail { namespace lcast {
         }
 #endif
         template <class C, class CharTraits>
-        enable_if_compatible_char_t<C>
+        enable_if_compatible_char_t<C, CharT>
         stream_in(lcast::exact<boost::basic_string_view<C, CharTraits>> x) noexcept {
             start = reinterpret_cast<const CharT*>(x.payload.data());
             finish = start + x.payload.size();
@@ -657,14 +667,14 @@ namespace boost { namespace detail { namespace lcast {
         }
 
         template <class C, std::size_t N>
-        bool stream_out(std::array<C, N>& output) noexcept {
-            static_assert(sizeof(C) == sizeof(CharT), "");
+        enable_if_compatible_char_t<C, CharT>
+        stream_out(std::array<C, N>& output) noexcept {
             return shr_std_array<N>(output);
         }
 
         template <class C, std::size_t N>
-        bool stream_out(boost::array<C, N>& output) noexcept {
-            static_assert(sizeof(C) == sizeof(CharT), "");
+        enable_if_compatible_char_t<C, CharT>
+        stream_out(boost::array<C, N>& output) noexcept {
             return shr_std_array<N>(output);
         }
 
@@ -746,6 +756,8 @@ namespace boost { namespace detail { namespace lcast {
 }}} // namespace boost::detail::lcast
 
 #undef BOOST_LCAST_NO_WCHAR_T
+
+#endif  // #if !defined(BOOST_USE_MODULES) || defined(BOOST_LEXICAL_CAST_INTERFACE_UNIT)
 
 #endif // BOOST_LEXICAL_CAST_DETAIL_CONVERTER_LEXICAL_HPP
 

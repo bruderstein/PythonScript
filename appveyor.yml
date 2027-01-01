@@ -1,4 +1,4 @@
-version: 3.0.27.{build}
+version: 3.0.28.{build}
 image: Visual Studio 2022
 
 
@@ -45,7 +45,7 @@ after_build:
     - if "%configuration%"=="Release" make.bat html
 
     - cd "%APPVEYOR_BUILD_FOLDER%"\installer
-    - dotnet tool install --global wix --version 7.0.0
+    - dotnet tool install --global wix --version 7.0.1
     - SET PYTHONBUILDDIR_ARM64="%APPVEYOR_BUILD_FOLDER%"\packages\pythonarm64.3.14.11\tools
     - SET PYTHONBUILDDIR_X64="%APPVEYOR_BUILD_FOLDER%"\packages\python.3.14.11\tools
     - SET PYTHONBUILDDIR="%APPVEYOR_BUILD_FOLDER%"\packages\pythonx86.3.14.11\tools

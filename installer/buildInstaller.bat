@@ -52,7 +52,7 @@ SET /p PYTHONSCRIPTVERSION= < %INST_TEMP_DIR%\version.txt
 cd ..\packages
 echo add UI extension globally
 wix eula accept wix7
-wix extension add -g WixToolset.UI.wixext/7.0.0
+wix extension add -g WixToolset.UI.wixext/7.0.1
 wix extension list -g
 cd ..\installer
 

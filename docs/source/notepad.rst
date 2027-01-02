@@ -5,6 +5,7 @@ Notepad++ Object
 
 
 .. property:: hwnd
+   :no-index:
 
    Returns the handle of the Notepad++ window.
 
@@ -92,6 +93,7 @@ Notepad++ Object
    Unregisters all callbacks
 
 .. method:: notepad.clearCallbacks(function)
+   :no-index:
 
    Unregisters all callbacks for the given function.  Note that this uses the actual function object, so if the function has
    been redefined since it was registered, this will fail.  If this has happened, use one of the other ``clearCallbacks()``
@@ -100,6 +102,7 @@ Notepad++ Object
 
 
 .. method:: notepad.clearCallbacks(eventsList)
+   :no-index:
 
    Unregisters all callbacks for the given list of events.::
 
@@ -108,6 +111,7 @@ Notepad++ Object
    See :class:`NOTIFICATION`
 
 .. method:: notepad.clearCallbacks(function, eventsList)
+   :no-index:
 
    Unregisters the callback for the given callback function for the list of events.
 
@@ -570,6 +574,7 @@ Notepad++ Object
 
 
 .. method:: notepad.setEncoding(encoding, bufferID)
+   :no-index:
 
    Sets the encoding of the given bufferID.  Use the :class:`BUFFERENCODING` constants
 

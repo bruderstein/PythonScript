@@ -24,213 +24,94 @@
 //Many thanks to Steven Watanabe, Joseph Gauterin and Niels Dekker.
 #include <cstddef> //for std::size_t
 #include <boost/move/detail/workaround.hpp>  //forceinline
-
-//Try to avoid including <algorithm>, as it's quite big
-#if defined(_MSC_VER) && defined(BOOST_DINKUMWARE_STDLIB)
-   #include <utility>   //Dinkum libraries define std::swap in utility which is lighter than algorithm
-#elif defined(BOOST_GNU_STDLIB)
-   //For non-GCC compilers, where GNUC version is not very reliable, or old GCC versions
-   //use the good old stl_algobase header, which is quite lightweight
-   #if !defined(BOOST_GCC) || ((__GNUC__ < 4) || ((__GNUC__ == 4) && (__GNUC_MINOR__ < 3)))
-      #include <bits/stl_algobase.h>
-   #elif (__GNUC__ == 4) && (__GNUC_MINOR__ == 3)
-      //In GCC 4.3 a tiny stl_move.h was created with swap and move utilities
-      #include <bits/stl_move.h>
-   #else
-      //In GCC 4.4 stl_move.h was renamed to move.h
-      #include <bits/move.h>
-   #endif
-#elif defined(_LIBCPP_VERSION) && (_LIBCPP_VERSION >= 13000)
-   #include <__utility/swap.h>  //libc++ refactored <utility> headers in smaller headers
-#elif defined(_LIBCPP_VERSION)
-   #include <type_traits>  //The initial import of libc++ defines std::swap and still there
-#elif __cplusplus >= 201103L
-   #include <utility>    //Fallback for C++ >= 2011
-#else
-   #include <algorithm>  //Fallback for C++98/03
-#endif
-
 #include <boost/move/utility_core.hpp> //for boost::move
+#include <boost/move/detail/type_traits.hpp> //for is_adl_swappable
+#include <boost/move/detail/iterator_traits.hpp> //for iterator_traits
 
 #if !defined(BOOST_MOVE_DOXYGEN_INVOKED)
 
-#if defined(BOOST_NO_CXX11_RVALUE_REFERENCES)
-namespace boost_move_member_swap {
-
-struct dont_care
-{
-   dont_care(...);
-};
-
-struct private_type
-{
-   static private_type p;
-   private_type const &operator,(int) const;
-};
-
-typedef char yes_type;            
-struct no_type{ char dummy[2]; }; 
-
-template<typename T>
-no_type is_private_type(T const &);
-
-yes_type is_private_type(private_type const &);
-
-template <typename Type>
-class has_member_function_named_swap
-{
-   struct BaseMixin
-   {
-      void swap();
-   };
-
-   struct Base : public Type, public BaseMixin { Base(); };
-   template <typename T, T t> class Helper{};
-
-   template <typename U>
-   static no_type deduce(U*, Helper<void (BaseMixin::*)(), &U::swap>* = 0);
-   static yes_type deduce(...);
-
-   public:
-   static const bool value = sizeof(yes_type) == sizeof(deduce((Base*)(0)));
-};
-
-template<typename Fun, bool HasFunc>
-struct has_member_swap_impl
-{
-   static const bool value = false;
-};
-
-template<typename Fun>
-struct has_member_swap_impl<Fun, true>
-{
-   struct FunWrap : Fun
-   {
-      FunWrap();
-
-      using Fun::swap;
-      private_type swap(dont_care) const;
-   };
-
-   static Fun &declval_fun();
-   static FunWrap declval_wrap();
-
-   static bool const value =
-      sizeof(no_type) == sizeof(is_private_type( (declval_wrap().swap(declval_fun()), 0)) );
-};
-
-template<typename Fun>
-struct has_member_swap : public has_member_swap_impl
-      <Fun, has_member_function_named_swap<Fun>::value>
-{};
-
-}  //namespace boost_move_member_swap
-
+//std::swap is never called (and no standard header is included). A swap found by argument
+//dependent lookup is used if the swap idiom ("using std::swap; swap(x, y);") selects it.
+//Otherwise a move-based swap is used, as std::swap does. std::swap specializations for
+//user types are not used (C++20 does not allow them). The behavior is the same in all
+//C++ standards, including C++03 with Boost.Move's move emulation.
 namespace boost_move_adl_swap{
 
-template<class P1, class P2, bool = P1::value>
-struct and_op_impl
-{  static const bool value = false; };
-
-template<class P1, class P2>
-struct and_op_impl<P1, P2, true>
-{  static const bool value = P2::value;   };
-
-template<class P1, class P2>
-struct and_op
-   : and_op_impl<P1, P2>
-{};
-
-//////
-
-template<class P1, class P2, bool = P1::value>
-struct and_op_not_impl
-{  static const bool value = false; };
-
-template<class P1, class P2>
-struct and_op_not_impl<P1, P2, true>
-{  static const bool value = !P2::value;   };
-
-template<class P1, class P2>
-struct and_op_not
-   : and_op_not_impl<P1, P2>
-{};
+//Hides the "swap" functions of the enclosing namespaces, so swap(x, y) only
+//finds the candidates found by argument dependent lookup (see is_adl_swappable)
+void swap();
 
 template<class T>
-inline void swap_proxy(T& x, T& y, typename boost::move_detail::enable_if_c<!boost::move_detail::has_move_emulation_enabled_impl<T>::value>::type* = 0)
-{
-   //use std::swap if argument dependent lookup fails
-   //Use using directive ("using namespace xxx;") instead as some older compilers
-   //don't do ADL with using declarations ("using ns::func;").
-   using namespace std;
-   swap(x, y);
-}
+BOOST_MOVE_FORCEINLINE BOOST_MOVE_CXX20_CONSTEXPR
+   typename boost::move_detail::enable_if_c<boost::move_detail::is_adl_swappable<T>::value, void>::type
+      swap_proxy(T& x, T& y)
+{  swap(x, y);  }
 
 template<class T>
-void swap_proxy(T& x, T& y
-               , typename boost::move_detail::enable_if< and_op_not_impl<boost::move_detail::has_move_emulation_enabled_impl<T>
-                                                                        , boost_move_member_swap::has_member_swap<T> >
-                                                       >::type* = 0)
+BOOST_MOVE_FORCEINLINE BOOST_MOVE_CXX20_CONSTEXPR
+   typename boost::move_detail::enable_if_c<!boost::move_detail::is_adl_swappable<T>::value, void>::type
+      swap_proxy(T& x, T& y)
 {  T t(::boost::move(x)); x = ::boost::move(y); y = ::boost::move(t);  }
 
-template<class T>
-inline void swap_proxy(T& x, T& y
-               , typename boost::move_detail::enable_if< and_op_impl< boost::move_detail::has_move_emulation_enabled_impl<T>
-                                                                    , boost_move_member_swap::has_member_swap<T> >
-                                                       >::type* = 0)
-{  x.swap(y);  }
-
-}  //namespace boost_move_adl_swap{
-
-#else
-
-namespace boost_move_adl_swap{
-
-template<class T>
-inline void swap_proxy(T& x, T& y)
-{
-   using std::swap;
-   swap(x, y);
-}
-
-}  //namespace boost_move_adl_swap{
-
-#endif   //#if defined(BOOST_NO_CXX11_RVALUE_REFERENCES)
-
-namespace boost_move_adl_swap{
-
 template<class T, std::size_t N>
-void swap_proxy(T (& x)[N], T (& y)[N])
+BOOST_MOVE_CXX20_CONSTEXPR void swap_proxy(T (& x)[N], T (& y)[N])
 {
    for (std::size_t i = 0; i < N; ++i){
       ::boost_move_adl_swap::swap_proxy(x[i], y[i]);
    }
 }
 
-}  //namespace boost_move_adl_swap {
+//iterator::reference is a reference: swap objects with adl_move_swap
+template<class It1, class It2, class SwapProxy>
+BOOST_MOVE_FORCEINLINE void iter_swap(const It1 &a, const It2 &b, boost::move_detail::true_, SwapProxy)
+{
+   ::boost_move_adl_swap::swap_proxy(*a, *b);
+}
 
-#endif   //!defined(BOOST_MOVE_DOXYGEN_INVOKED)
+//iterator::reference is a proxy returned by value and ADL finds a swap for the proxies
+template<class It1, class It2>
+BOOST_MOVE_FORCEINLINE void iter_swap(const It1 &a, const It2 &b, boost::move_detail::false_, boost::move_detail::true_)
+{
+   swap(*a, *b);
+}
+
+//iterator::reference is a proxy returned by value and there is there is no ADL swap
+template<class It1, class It2>
+BOOST_MOVE_FORCEINLINE void iter_swap(const It1 &a, const It2 &b, boost::move_detail::false_, boost::move_detail::false_)
+{
+   typename boost::movelib::iterator_traits<It1>::value_type t(*a);
+   *a = *b;
+   *b = ::boost::move(t);
+}
+
+}  //namespace boost_move_adl_swap{
+
+#endif   // !defined(BOOST_MOVE_DOXYGEN_INVOKED)
 
 namespace boost{
 
-//! Exchanges the values of a and b, using Argument Dependent Lookup (ADL) to select a
-//! specialized swap function if available. If no specialized swap function is available,
-//! std::swap is used.
-//!
-//! <b>Exception</b>: If T uses Boost.Move's move emulation and the compiler has
-//! no rvalue references then:
-//!
-//!   -  If T has a <code>T::swap(T&)</code> member, that member is called.
-//!   -  Otherwise a move-based swap is called, equivalent to: 
-//!      <code>T t(::boost::move(x)); x = ::boost::move(y); y = ::boost::move(t);</code>.
+//! Exchanges the values of x and y, using Argument Dependent Lookup (ADL) to select a
+//! specialized swap function if available.
+//! If no specialized swap function is available, a move-based swap
+//! is called
 template<class T>
-inline void adl_move_swap(T& x, T& y)
+BOOST_MOVE_FORCEINLINE BOOST_MOVE_CXX20_CONSTEXPR void adl_move_swap(T& x, T& y)
 {
    ::boost_move_adl_swap::swap_proxy(x, y);
 }
 
+//! Exchanges the values of the elements pointed to by a and b
+template<class ForwardIt1, class ForwardIt2>
+BOOST_MOVE_FORCEINLINE void adl_move_iter_swap(const ForwardIt1 &a, const ForwardIt2 &b)
+{
+   typedef typename boost::movelib::iterator_traits<ForwardIt1>::reference reference;
+   typedef boost::move_detail::is_reference<reference> is_ref_t;
+   ::boost_move_adl_swap::iter_swap(a, b, boost::move_detail::bool_<is_ref_t::value>()
+      , boost::move_detail::bool_<!is_ref_t::value && boost::move_detail::is_adl_rvalue_swappable<reference>::value>());
+}
+
 //! Exchanges elements between range [first1, last1) and another range starting at first2
-//! using boost::adl_move_swap.
+//! using boost::adl_move_iter_swap.
 //! 
 //! Parameters:
 //!   first1, last1   -   the first range of elements to swap
@@ -246,27 +127,35 @@ inline void adl_move_swap(T& x, T& y)
 template<class ForwardIt1, class ForwardIt2>
 ForwardIt2 adl_move_swap_ranges(ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 first2)
 {
-    while (first1 != last1) {
-      ::boost::adl_move_swap(*first1, *first2);
+   while (first1 != last1) {
+      ::boost::adl_move_iter_swap(first1, first2);
       ++first1;
       ++first2;
     }
    return first2;
 }
 
+//! Exchanges elements between range [first1, last1) and another range ending at last2
+//! using boost::adl_move_iter_swap. Elements are swapped from the end to the start.
+//!
+//! Parameters:
+//!   first1, last1   -   the first range of elements to swap
+//!   last2   -   end of the second range of elements to swap
+//!
+//! Type requirements:
+//!   - BidirIt1, BidirIt2 must meet the requirements of BidirectionalIterator.
+//!   - The types of dereferenced BidirIt1 and BidirIt2 must meet the
+//!     requirements of Swappable
+//!
+//! Return value: Iterator to the first element exchanged in the range ending at last2.
 template<class BidirIt1, class BidirIt2>
 BidirIt2 adl_move_swap_ranges_backward(BidirIt1 first1, BidirIt1 last1, BidirIt2 last2)
 {
    while (first1 != last1) {
-      ::boost::adl_move_swap(*(--last1), *(--last2));
+      --last1; --last2;
+      ::boost::adl_move_iter_swap(last1, last2);
    }
    return last2;
-}
-
-template<class ForwardIt1, class ForwardIt2>
-void adl_move_iter_swap(ForwardIt1 a, ForwardIt2 b)
-{
-   boost::adl_move_swap(*a, *b); 
 }
 
 }  //namespace boost{

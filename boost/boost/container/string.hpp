@@ -26,9 +26,9 @@
 #include <boost/container/allocator_traits.hpp>
 #include <boost/container/new_allocator.hpp> //new_allocator
 #include <boost/container/throw_exception.hpp>
+#include <boost/container/options.hpp>
 // container/detail
 #include <boost/container/detail/alloc_helpers.hpp>
-#include <boost/container/detail/allocator_version_traits.hpp>
 #include <boost/container/detail/allocation_type.hpp>
 #include <boost/container/detail/iterator.hpp>
 #include <boost/container/detail/iterators.hpp>
@@ -36,7 +36,9 @@
 #include <boost/container/detail/mpl.hpp>
 #include <boost/container/detail/next_capacity.hpp>
 #include <boost/move/detail/to_raw_pointer.hpp>
+#include <boost/move/detail/iterator_to_raw_pointer.hpp>
 #include <boost/container/detail/version_type.hpp>
+#include <boost/container/detail/placement_new.hpp>
 #include <boost/container/detail/type_traits.hpp>
 #include <boost/container/detail/algorithm.hpp>
 #include <boost/container/detail/minimal_char_traits_header.hpp>  // for char_traits
@@ -48,6 +50,7 @@
 #include <boost/move/utility_core.hpp>
 #include <boost/move/adl_move_swap.hpp>
 #include <boost/move/traits.hpp>
+#include <boost/move/algo/detail/rotate.hpp>
 
 #include <iosfwd> 
 #include <istream>   //
@@ -62,8 +65,8 @@
 #include <initializer_list>   //for std::initializer_list
 #endif
 
-//GCC 12 has a regression for array-bounds warnings
-#if defined(BOOST_GCC) && (BOOST_GCC >= 120000) && (BOOST_GCC < 130000)
+//GCC before 13 gives false array-bounds warnings
+#if defined(BOOST_GCC) && (BOOST_GCC >= 40600) && (BOOST_GCC < 130000)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Warray-bounds"
 #endif
@@ -73,7 +76,63 @@ namespace boost {
 namespace container {
 
 #ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
+
+template<class Options, class AllocatorSizeType>
+struct get_string_opt
+{
+   typedef string_opt< typename default_if_void<typename Options::growth_factor_type, growth_factor_60>::type
+                     , typename default_if_void<typename Options::stored_size_type, AllocatorSizeType>::type
+                     , Options::inline_chars
+                     > type;
+};
+
+template<class AllocatorSizeType>
+struct get_string_opt<void, AllocatorSizeType>
+{
+   typedef string_opt<growth_factor_60, AllocatorSizeType, 0u> type;
+};
+
 namespace dtl {
+
+//Traits::copy, move and compare usually call memcpy, memmove and memcmp, which
+//require non-null pointers even if the count is zero. A string or a view can
+//have a null pointer if its size is zero, so these helpers do not call Traits
+//for a zero count. GCC 12 still reports -Wnonnull for constant null pointers on
+//paths where the count is zero and the call can not run: a false positive.
+#if defined(BOOST_GCC) && (BOOST_GCC >= 40600)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnonnull"
+#endif
+
+template<class Traits, class CharT>
+BOOST_CONTAINER_FORCEINLINE void string_traits_copy(CharT* dst, const CharT* src, std::size_t n)
+{
+   BOOST_ASSERT((dst && src) || !n);
+   if (BOOST_LIKELY(n != 0))
+      Traits::copy(dst, src, n);
+}
+
+template<class Traits, class CharT>
+BOOST_CONTAINER_FORCEINLINE void string_traits_move(CharT* dst, const CharT* src, std::size_t n)
+{
+   BOOST_ASSERT((dst && src) || !n);
+   if (BOOST_LIKELY(n != 0))
+      Traits::move(dst, src, n);
+}
+
+template<class Traits, class CharT>
+BOOST_CONTAINER_FORCEINLINE int string_traits_compare(const CharT* a, const CharT* b, std::size_t n)
+{
+   BOOST_ASSERT((a && b) || !n);
+   if (BOOST_LIKELY(n != 0))
+      return Traits::compare(a, b, n);
+   return 0;
+}
+
+#if defined(BOOST_GCC) && (BOOST_GCC >= 40600)
+#pragma GCC diagnostic pop
+#endif
+
 // ------------------------------------------------------------
 // Class basic_string_base.
 
@@ -84,7 +143,7 @@ namespace dtl {
 // memory. The destructor assumes that the memory either is the internal buffer,
 // or else points to a block of memory that was allocated using string_base's
 // allocator and whose size is this->m_storage.
-template <class Allocator>
+template <class Allocator, class Options>
 class basic_string_base
 {
    basic_string_base & operator=(const basic_string_base &);
@@ -98,8 +157,18 @@ class basic_string_base
    typedef typename allocator_traits_type::value_type       value_type;
    typedef typename allocator_traits_type::size_type        size_type;
    typedef typename allocator_traits_type::difference_type  difference_type;
+   typedef typename boost::container::
+      allocator_traits<allocator_type>::size_type           alloc_size_type;
+   typedef typename get_string_opt
+      <Options, alloc_size_type>::type                      options_type;
+   typedef typename options_type::growth_factor_type        growth_factor_type;
+   typedef typename options_type::stored_size_type          stored_size_type;
+   BOOST_CONTAINER_STATIC_ASSERT_MSG( (stored_size_type(-1) > stored_size_type(0))
+                                    , "stored_size must be an unsigned integer type");
 
    typedef ::boost::intrusive::pointer_traits<pointer> pointer_traits;
+
+   static const std::size_t inline_chars = options_type::inline_chars;
 
    inline basic_string_base()
       : members_()
@@ -142,10 +211,10 @@ class basic_string_base
    //This is the structure controlling a long string
    struct long_t
    {
-      size_type      is_short  : 1;
-      size_type      length    : (sizeof(size_type)*CHAR_BIT - 1);
-      size_type      storage;
-      pointer        start;
+      stored_size_type  is_short  : 1;
+      stored_size_type  length    : (sizeof(stored_size_type)*CHAR_BIT - 1);
+      stored_size_type  storage;
+      pointer           start;
 
       inline long_t()
          : is_short(0)
@@ -187,25 +256,43 @@ class basic_string_base
 
    //This type has the same alignment and size as long_t but it's POD
    //so, unlike long_t, it can be placed in a union
-
    typedef typename dtl::aligned_storage
       <sizeof(long_t), dtl::alignment_of<long_t>::value>::type   long_raw_t;
 
+   template <std::size_t NChar>
+   union short_type_test
+   {
+      long_raw_t l;
+      struct short_t
+      {
+         short_header   h;
+         value_type     data[NChar+1u];
+      } s;
+   };
+
    protected:
-   BOOST_STATIC_CONSTEXPR size_type  MinInternalBufferChars = 8;
-   BOOST_STATIC_CONSTEXPR size_type  AlignmentOfValueType =
-      alignment_of<value_type>::value;
-   BOOST_STATIC_CONSTEXPR size_type  ShortDataOffset = ((sizeof(short_header)-1)/AlignmentOfValueType+1)*AlignmentOfValueType;
-   BOOST_STATIC_CONSTEXPR size_type  ZeroCostInternalBufferChars =
-      (sizeof(long_t) - ShortDataOffset)/sizeof(value_type);
-   BOOST_STATIC_CONSTEXPR size_type  UnalignedFinalInternalBufferChars =
-      (ZeroCostInternalBufferChars > MinInternalBufferChars) ?
-                ZeroCostInternalBufferChars : MinInternalBufferChars;
+   //Due to internal data representation constraints, inline chars cannot be bigger than this
+   BOOST_STATIC_CONSTEXPR size_type  MaxInlineChars = 127u;
+   BOOST_CONTAINER_STATIC_ASSERT(inline_chars <= MaxInlineChars);
+
+   BOOST_STATIC_CONSTEXPR size_type  SizeOfValueType = sizeof(value_type);
+   BOOST_STATIC_CONSTEXPR size_type  ShortDataOffset = ((sizeof(short_header)-1)/SizeOfValueType+1)*SizeOfValueType;
+   BOOST_STATIC_CONSTEXPR size_type  ZeroCostInternalStorage = (sizeof(long_t) - ShortDataOffset)/sizeof(value_type);
+   BOOST_STATIC_CONSTEXPR size_type  InlineCharsStorage = (sizeof(short_type_test<inline_chars>) - ShortDataOffset)/sizeof(value_type);
+
+   //Select the biggest internal buffer between zero-cost SSO and user-requested SSO
+   BOOST_STATIC_CONSTEXPR size_type  CandidateInternalStorageChars =
+      ZeroCostInternalStorage > InlineCharsStorage ? ZeroCostInternalStorage : InlineCharsStorage;
+
+   //Clamp internal buffer chars to MaxInlineChars
+   BOOST_STATIC_CONSTEXPR size_type  MaxInlineStorage = MaxInlineChars+1u;
+   BOOST_STATIC_CONSTEXPR size_type  FinalInternalStorage =
+      CandidateInternalStorageChars < MaxInlineStorage ? CandidateInternalStorageChars : MaxInlineStorage;
 
    struct short_t
    {
       short_header   h;
-      value_type     data[UnalignedFinalInternalBufferChars];
+      value_type     data[FinalInternalStorage];
    };
 
    union repr_t_size_t
@@ -226,7 +313,7 @@ class basic_string_base
    {
       inline void init()
       {
-         short_t &s = *::new(&this->m_repr) short_t;
+         short_t &s = *::new(&this->m_repr, boost_container_new_t()) short_t;
          s.h.is_short = 1;
          s.h.length = 0;
       }
@@ -240,16 +327,16 @@ class basic_string_base
          :  allocator_type(boost::forward<AllocatorConvertible>(a))
       { this->init(); }
 
-      inline const short_t *pshort_repr() const
+      inline const short_t * pshort_repr() const
       {  return move_detail::launder_cast<const short_t*>(&m_repr);  }
 
-      inline const long_t *plong_repr() const
+      inline const long_t * plong_repr() const
       {  return move_detail::launder_cast<const long_t*>(&m_repr);  }
 
-      inline short_t *pshort_repr()
+      inline short_t * pshort_repr()
       {  return move_detail::launder_cast<short_t*>(&m_repr);  }
 
-      inline long_t *plong_repr()
+      inline long_t * plong_repr()
       {  return move_detail::launder_cast<long_t*>(&m_repr);  }
 
       repr_t m_repr;
@@ -261,7 +348,13 @@ class basic_string_base
    inline allocator_type &alloc()
    {  return members_;  }
 
-   BOOST_STATIC_CONSTEXPR size_type InternalBufferChars = (sizeof(repr_t) - ShortDataOffset)/sizeof(value_type);
+   BOOST_STATIC_CONSTEXPR size_type InternalBufferChars = FinalInternalStorage;
+
+   //The internal buffer (inline_chars) must not be bigger than the biggest dynamic buffer that
+   //stored_size can represent (one bit of stored_size is used for the short/long flag)
+   BOOST_CONTAINER_STATIC_ASSERT_MSG
+      ( (InternalBufferChars <= (size_type(stored_size_type(-1)) >> 1u))
+      , "inline_chars is too big for the stored_size option");
 
    private:
 
@@ -278,9 +371,9 @@ class basic_string_base
       return hdr.is_short != 0;
    }
 
-   inline short_t *construct_short()
+   inline short_t * construct_short()
    {
-      short_t *ps = ::new(&this->members_.m_repr) short_t;
+      short_t *ps = ::new(&this->members_.m_repr, boost_container_new_t()) short_t;
       ps->h.is_short = 1;
       return ps;
    }
@@ -291,18 +384,18 @@ class basic_string_base
       this->members_.pshort_repr()->~short_t();
    }
 
-   short_t *assure_short()
+   //Precondition: !is_short(). Frees the dynamic buffer and changes to the short representation.
+   //The size and the characters of the short representation are not initialized.
+   void priv_long_to_short()
    {
-      if (!this->is_short()){
-         this->destroy_long();
-         return construct_short();
-      }
-      return this->members_.pshort_repr();
+      this->deallocate(this->priv_long_addr(), this->priv_long_storage());
+      this->destroy_long();
+      this->construct_short();
    }
 
-   inline long_t *construct_long()
+   inline long_t * construct_long()
    {
-      long_t *pl = ::new(&this->members_.m_repr) long_t;
+      long_t *pl = ::new(&this->members_.m_repr, boost_container_new_t()) long_t;
       //is_short flag is written in the constructor
       return pl;
    }
@@ -313,16 +406,23 @@ class basic_string_base
       this->members_.plong_repr()->~long_t();
    }
 
-   long_t *assure_long()
+   //Stores a new dynamic buffer. If was_short (the value of is_short() read by the caller), changes
+   //to the long representation, else frees the old dynamic buffer.
+   void priv_set_long_buffer(bool was_short, pointer addr, size_type sz, size_type storage)
    {
-      if (this->is_short()){
+      BOOST_ASSERT(was_short == this->is_short());
+      if (was_short){
          this->destroy_short();
-         return this->construct_long();
+         this->construct_long();
       }
-      return this->members_.plong_repr();
+      else{
+         this->deallocate(this->priv_long_addr(), this->priv_long_storage());
+      }
+      this->priv_long_addr(addr);
+      this->priv_long_size(sz);
+      this->priv_long_storage(storage);
    }
 
-  
    protected:
 
    typedef dtl::integral_constant<unsigned,
@@ -333,18 +433,63 @@ class basic_string_base
                          size_type &prefer_in_recvd_out_size,
                          pointer &reuse)
    {
-      if(this->is_short() && (command & (expand_fwd | expand_bwd)) ){
+      //Test the command first: if it has no expansion bits (often a constant), is_short() is not read
+      if((command & (expand_fwd | expand_bwd)) && this->is_short()){
          reuse = 0;
          command &= ~(expand_fwd | expand_bwd);
       }
-      return dtl::allocator_version_traits<allocator_type>::allocation_command
-         (this->alloc(), command, limit_size, prefer_in_recvd_out_size, reuse);
+      return this->priv_allocation_command(alloc_version(), command, limit_size, prefer_in_recvd_out_size, reuse);
    }
 
-   size_type next_capacity(size_type additional_objects) const
+   pointer priv_allocation_command(version_1, allocation_type command,
+                         size_type,
+                         size_type &prefer_in_recvd_out_size,
+                         pointer &reuse)
    {
-      return growth_factor_100()
-            ( this->priv_storage(), additional_objects, allocator_traits_type::max_size(this->alloc()));
+      (void)command;
+      BOOST_ASSERT( (command & allocate_new));
+      BOOST_ASSERT(!(command & nothrow_allocation));
+      pointer const p = this->alloc().allocate(prefer_in_recvd_out_size);
+      reuse = pointer();
+      return p;
+   }
+
+   pointer priv_allocation_command(version_2, allocation_type command,
+                         size_type limit_size,
+                         size_type &prefer_in_recvd_out_size,
+                         pointer &reuse)
+   {
+      pointer const p = this->alloc().allocation_command(command, limit_size, prefer_in_recvd_out_size, reuse);
+      //The received size can be bigger than requested: never store a storage bigger than the maximum stored_size
+      const size_type max_storage = this->priv_max_storage();
+      if (prefer_in_recvd_out_size > max_storage)
+         prefer_in_recvd_out_size = max_storage;
+      return p;
+   }
+
+   size_type priv_max_storage() const
+   {
+      size_type max_storage = allocator_traits_type::max_size(this->alloc());
+      //We need a bit to store the short/ong bit so we can only use half of the stored_size_type capacity
+      (clamp_by_half_stored_size_type<size_type>)(max_storage, stored_size_type());
+      return max_storage;
+   }
+
+   static size_type next_storage
+      (size_type additional_objects, size_type current_size, size_type current_storage, size_type max_storage)
+   {
+      const size_type cur_cap = size_type(current_storage - 1u);
+      const size_type spare_cap = size_type(cur_cap - current_size);
+      BOOST_ASSERT(additional_objects > spare_cap);
+      const size_type max_cap = max_storage - 1u;  //we need to save space for null terminator
+      const size_type min_additional_obj = size_type(additional_objects - spare_cap);
+
+      //cur_cap is bigger than max_cap only if the allocator max_size is smaller than the current buffer
+      if ( BOOST_UNLIKELY(cur_cap > max_cap || size_type(max_cap - cur_cap) < min_additional_obj) )
+         boost::container::throw_length_error("get_next_capacity, allocator or storage_size_type's max size reached");
+
+      return growth_factor_type()
+            ( current_storage, min_additional_obj, max_storage);
    }
 
    void deallocate(pointer p, size_type n)
@@ -369,30 +514,33 @@ class basic_string_base
          );
    }
 
+   //n is the number of characters, without the null terminator
    void allocate_initial_block(size_type n)
    {
       if (n <= this->max_size()) {
-         if(n > InternalBufferChars){
-            size_type new_cap = this->next_capacity(n);
+         if(n >= InternalBufferChars){
+            size_type new_storage = n + 1u;
             pointer reuse = 0;
-            pointer p = this->allocation_command(allocate_new, n, new_cap, reuse);
+            pointer p = this->allocation_command(allocate_new, n, new_storage, reuse);
             BOOST_ASSERT(this->is_short());
             this->construct_long();
             this->priv_long_addr(p);
             this->priv_long_size(0);
-            this->priv_storage(new_cap);
+            this->priv_long_storage(new_storage);
          }
       }
-      else{
+      else {
          throw_length_error("basic_string::allocate_initial_block max_size() exceeded");
       }
    }
 
-   inline void deallocate_block()
-   {  this->deallocate(this->priv_addr(), this->priv_storage());  }
-
+   //The allocator and the stored_size limits, minus the null terminator. The internal
+   //buffer does not use the allocator, so it is always available.
    inline size_type max_size() const
-   {  return allocator_traits_type::max_size(this->alloc()) - 1; }
+   {
+      const size_type max_storage = this->priv_max_storage();
+      return size_type((max_storage > InternalBufferChars ? max_storage : InternalBufferChars) - 1u);
+   }
 
    protected:
    inline size_type priv_capacity() const
@@ -438,15 +586,9 @@ class basic_string_base
    inline size_type priv_long_storage() const
    {  return this->members_.plong_repr()->storage;  }
 
-   inline void priv_storage(size_type storage)
-   {
-      if(!this->is_short())
-         this->priv_long_storage(storage);
-   }
-
    inline void priv_long_storage(size_type storage)
    {
-      this->members_.plong_repr()->storage = storage;
+      this->members_.plong_repr()->storage = static_cast<stored_size_type>(storage);
    }
 
    inline size_type priv_size() const
@@ -458,17 +600,37 @@ class basic_string_base
    inline size_type priv_long_size() const
    {  return this->members_.plong_repr()->length;  }
 
-   inline void priv_size(size_type sz)
+   //Sets the size when the caller knows the representation
+   inline void priv_size(bool short_repr, size_type sz)
    {
-      if(this->is_short())
+      if(short_repr)
          this->priv_short_size(sz);
       else
          this->priv_long_size(sz);
    }
 
+   //Reads the address, size and storage of the buffer with only one is_short() test.
+   //Returns is_short().
+   BOOST_CONTAINER_FORCEINLINE bool priv_repr_data(pointer &addr, size_type &sz, size_type &storage) const
+   {
+      if(this->is_short()){
+         addr    = this->priv_short_addr();
+         sz      = this->priv_short_size();
+         storage = this->priv_short_storage();
+         return true;
+      }
+      else{
+         addr    = this->priv_long_addr();
+         sz      = this->priv_long_size();
+         storage = this->priv_long_storage();
+         return false;
+      }
+   }
+
    inline void priv_short_size(size_type sz)
    {
       typedef unsigned char uchar_type;
+      BOOST_ASSERT(sz < uchar_type(-1));
       BOOST_STATIC_CONSTEXPR uchar_type mask = uchar_type(uchar_type(-1) >> 1U);
       BOOST_ASSERT( sz <= mask );
       //Make -Wconversion happy
@@ -477,10 +639,10 @@ class basic_string_base
 
    inline void priv_long_size(size_type sz)
    {
-      BOOST_STATIC_CONSTEXPR size_type mask = size_type(-1) >> 1U;
+      BOOST_STATIC_CONSTEXPR stored_size_type mask = static_cast<stored_size_type>(stored_size_type(-1) >> 1U);
       BOOST_ASSERT( sz <= mask );
       //Make -Wconversion happy
-      this->members_.plong_repr()->length = sz & mask;
+      this->members_.plong_repr()->length = static_cast<stored_size_type>(sz & mask);
    }
    #if defined(BOOST_GCC) && (BOOST_GCC >= 40700)
    #pragma GCC diagnostic pop
@@ -497,18 +659,18 @@ class basic_string_base
          else{
             short_t short_backup(*this->members_.pshort_repr());
             this->members_.pshort_repr()->~short_t();
-            ::new(this->members_.plong_repr()) long_t(*other.members_.plong_repr());
+            ::new(this->members_.plong_repr(), boost_container_new_t()) long_t(*other.members_.plong_repr());
             other.members_.plong_repr()->~long_t();
-            ::new(other.members_.pshort_repr()) short_t(short_backup);
+            ::new(other.members_.pshort_repr(), boost_container_new_t()) short_t(short_backup);
          }
       }
       else{
          if(other.is_short()){
             short_t short_backup(*other.members_.pshort_repr());
             other.members_.pshort_repr()->~short_t();
-            ::new(other.members_.plong_repr()) long_t(*this->members_.plong_repr());
+            ::new(other.members_.plong_repr(), boost_container_new_t()) long_t(*this->members_.plong_repr());
             this->members_.plong_repr()->~long_t();
-            ::new(this->members_.pshort_repr()) short_t(short_backup);
+            ::new(this->members_.pshort_repr(), boost_container_new_t()) short_t(short_backup);
          }
          else{
             boost::adl_move_swap(*this->members_.plong_repr(), *other.members_.plong_repr());
@@ -552,23 +714,27 @@ class basic_string_base
 //!
 //! \tparam CharT The type of character it contains.
 //! \tparam Traits The Character Traits type, which encapsulates basic character operations
-//! \tparam Allocator The allocator, used for internal memory management.
+//! \tparam Allocator The allocator, used for internal memory management. Use void
+//!   for the default allocator. An allocator whose \c value_type is \c void
+//!   is rebound to \c CharT.
+//! \tparam Options A type produced from \c boost::container::string_options.
 #ifdef BOOST_CONTAINER_DOXYGEN_INVOKED
-template <class CharT, class Traits = std::char_traits<CharT>, class Allocator = void >
+template <class CharT, class Traits = std::char_traits<CharT>, class Allocator = void, class Options = void >
 #else
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 #endif
 class basic_string
-   :  private dtl::basic_string_base<typename real_allocator<CharT, Allocator>::type>
+   :  private dtl::basic_string_base<typename real_allocator<CharT, Allocator>::type, Options>
 {
    #ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
    private:
    BOOST_COPYABLE_AND_MOVABLE(basic_string)
-   typedef dtl::basic_string_base<typename real_allocator<CharT, Allocator>::type> base_t;
+   typedef dtl::basic_string_base<typename real_allocator<CharT, Allocator>::type, Options> base_t;
    typedef typename base_t::allocator_traits_type allocator_traits_type;
+
    BOOST_STATIC_CONSTEXPR typename base_t::size_type InternalBufferChars = base_t::InternalBufferChars;
 
-   protected:
+   private:
    // Allocator helper class to use a char_traits as a function object.
 
    template <class Tr>
@@ -610,23 +776,29 @@ class basic_string
    //                    types
    //
    //////////////////////////////////////////////
-   typedef Traits                                                                      traits_type;
-   typedef CharT                                                                       value_type;
-   typedef typename real_allocator<CharT, Allocator>::type                             allocator_type;
-   typedef typename ::boost::container::allocator_traits<allocator_type>::pointer           pointer;
-   typedef typename ::boost::container::allocator_traits<allocator_type>::const_pointer     const_pointer;
-   typedef typename ::boost::container::allocator_traits<allocator_type>::reference         reference;
-   typedef typename ::boost::container::allocator_traits<allocator_type>::const_reference   const_reference;
-   typedef typename ::boost::container::allocator_traits<allocator_type>::size_type         size_type;
-   typedef typename ::boost::container::allocator_traits<allocator_type>::difference_type   difference_type;
-   typedef BOOST_CONTAINER_IMPDEF(allocator_type)                                      stored_allocator_type;
-   typedef BOOST_CONTAINER_IMPDEF(pointer)                                             iterator;
-   typedef BOOST_CONTAINER_IMPDEF(const_pointer)                                       const_iterator;
-   typedef BOOST_CONTAINER_IMPDEF(boost::container::reverse_iterator<iterator>)        reverse_iterator;
-   typedef BOOST_CONTAINER_IMPDEF(boost::container::reverse_iterator<const_iterator>)  const_reverse_iterator;
-   BOOST_STATIC_CONSTEXPR size_type npos = size_type(-1);
+   typedef Traits                                                                         traits_type;
+   typedef CharT                                                                          value_type;
+   typedef typename real_allocator<CharT, Allocator>::type                                allocator_type;
+   typedef typename boost::container::allocator_traits<allocator_type>::pointer         pointer;
+   typedef typename boost::container::allocator_traits<allocator_type>::const_pointer   const_pointer;
+   typedef typename boost::container::allocator_traits<allocator_type>::reference       reference;
+   typedef typename boost::container::allocator_traits<allocator_type>::const_reference const_reference;
+   typedef typename boost::container::allocator_traits<allocator_type>::size_type       size_type;
+   typedef typename boost::container::allocator_traits<allocator_type>::difference_type difference_type;
+   typedef BOOST_CONTAINER_IMPDEF(allocator_type)                                         stored_allocator_type;
+   typedef BOOST_CONTAINER_IMPDEF(pointer)                                                iterator;
+   typedef BOOST_CONTAINER_IMPDEF(const_pointer)                                          const_iterator;
+   typedef BOOST_CONTAINER_IMPDEF(boost::container::reverse_iterator<iterator>)           reverse_iterator;
+   typedef BOOST_CONTAINER_IMPDEF(boost::container::reverse_iterator<const_iterator>)     const_reverse_iterator;
+   static const size_type npos = size_type(-1);
 
    #ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
+
+   typedef typename base_t::alloc_size_type                                               alloc_size_type;
+   typedef typename base_t::options_type                                                  options_type;
+   typedef typename base_t::growth_factor_type                                            growth_factor_type;
+   typedef typename base_t::stored_size_type                                              stored_size_type;
+
    private:
 
    //`allocator_type::value_type` must match container's `value type`. If this
@@ -652,8 +824,13 @@ class basic_string
       //Select allocator as in copy constructor as reserve_t-based constructors
       //are two step copies optimized for capacity
       : base_t( allocator_traits_type::select_on_container_copy_construction(a)
-              , n + 1)
+              , n)
    { this->priv_terminate_string(); }
+
+   #if !defined( BOOST_NO_CXX11_NULLPTR )
+   BOOST_DELETED_FUNCTION(basic_string( decltype(nullptr) ))
+   public:
+   #endif   //!defined( BOOST_NO_CXX11_NULLPTR )
 
    #endif   //#ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
 
@@ -662,7 +839,7 @@ class basic_string
    //! <b>Throws</b>: If allocator_type's default constructor throws.
    basic_string() BOOST_NOEXCEPT_IF(dtl::is_nothrow_default_constructible<allocator_type>::value)
       : base_t()
-   { this->priv_terminate_string(); }
+   { this->priv_short_terminate(); }
 
 
    //! <b>Effects</b>: Constructs a basic_string taking the allocator as parameter.
@@ -670,7 +847,7 @@ class basic_string
    //! <b>Throws</b>: Nothing
    explicit basic_string(const allocator_type& a) BOOST_NOEXCEPT_OR_NOTHROW
       : base_t(a)
-   { this->priv_terminate_string(); }
+   { this->priv_short_terminate(); }
 
    //! <b>Effects</b>: Copy constructs a basic_string.
    //!
@@ -680,7 +857,7 @@ class basic_string
    basic_string(const basic_string& s)
       :  base_t(allocator_traits_type::select_on_container_copy_construction(s.alloc()))
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       this->assign(s.begin(), s.end());
    }
 
@@ -689,9 +866,9 @@ class basic_string
    //! <b>Throws</b>: If allocator_type's default constructor or allocation throws.
    template<template <class, class> class BasicStringView>
    explicit basic_string(BasicStringView<CharT, Traits> sv, const allocator_type& a = allocator_type())
-      :  base_t(allocator_traits_type::select_on_container_copy_construction(a))
+      :  base_t(a)
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       this->assign(sv);
    }
 
@@ -703,6 +880,7 @@ class basic_string
    basic_string(BOOST_RV_REF(basic_string) s) BOOST_NOEXCEPT_OR_NOTHROW
       : base_t(boost::move(s.alloc()))
    {
+      this->priv_short_terminate();
       if(s.alloc() == this->alloc()){
          this->swap_data(s);
       }
@@ -716,23 +894,25 @@ class basic_string
    //! <b>Postcondition</b>: x == *this.
    //!
    //! <b>Throws</b>: If allocation throws.
-   basic_string(const basic_string& s, const allocator_type &a)
+   basic_string(const basic_string& s, const BOOST_CONTAINER_DOC1ST(allocator_type, typename dtl::type_identity<allocator_type>::type) &a)
       :  base_t(a)
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       this->assign(s.begin(), s.end());
    }
 
    //! <b>Effects</b>: Move constructor using the specified allocator.
    //!                 Moves s's resources to *this.
    //!
-   //! <b>Throws</b>: If allocation throws.
+   //! <b>Throws</b>: Nothing if allocator_traits_type::is_always_equal::value is true.
+   //!   Otherwise, if allocation throws.
    //!
    //! <b>Complexity</b>: Constant if a == s.get_allocator(), linear otherwise.
-   basic_string(BOOST_RV_REF(basic_string) s, const allocator_type &a)
+   basic_string(BOOST_RV_REF(basic_string) s, const BOOST_CONTAINER_DOC1ST(allocator_type, typename dtl::type_identity<allocator_type>::type) &a)
+      BOOST_NOEXCEPT_IF(allocator_traits_type::is_always_equal::value)
       : base_t(a)
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       if(s.alloc() == this->alloc()){
          this->swap_data(s);
       }
@@ -746,7 +926,7 @@ class basic_string
    basic_string(const basic_string& s, size_type pos, size_type n = npos)
       : base_t()
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       if (pos > s.size())
          throw_out_of_range("basic_string::basic_string out of range position");
       else
@@ -759,7 +939,7 @@ class basic_string
    basic_string(const basic_string& s, size_type pos, size_type n, const allocator_type& a)
       : base_t(a)
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       if (pos > s.size())
          throw_out_of_range("basic_string::basic_string out of range position");
       else
@@ -767,39 +947,51 @@ class basic_string
             (s.begin() + pos, s.begin() + pos + dtl::min_value(n, s.size() - pos));
    }
 
+   //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
+   //!
    //! <b>Effects</b>: Constructs a basic_string taking a default-constructed allocator,
-   //!   and is initialized by a specific number of characters of the s c-string.
+   //!   and is initialized by the first n characters of the array pointed to by s.
    basic_string(const CharT* s, size_type n)
       : base_t()
    {
-      this->priv_terminate_string();
-      this->assign(s, s + difference_type(n));
+      this->priv_short_terminate();
+      this->assign(s, n);  // assign checks for s != 0 when n != 0
    }
 
+   //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
+   //!
    //! <b>Effects</b>: Constructs a basic_string taking the allocator as parameter,
-   //!   and is initialized by a specific number of characters of the s c-string.
+   //!   and is initialized by the first n characters of the array pointed to by s.
    basic_string(const CharT* s, size_type n, const allocator_type& a)
       : base_t(a)
    {
-      this->priv_terminate_string();
-      this->assign(s, s + difference_type(n));
+      this->priv_short_terminate();
+      this->assign(s, n);  // assign checks for s != 0 when n != 0
    }
 
+   //! <b>Requires</b>: s points to an array of at least traits::length(s) + 1 elements of CharT.
+   //!
    //! <b>Effects</b>: Constructs a basic_string with a default-constructed allocator,
    //!   and is initialized by the null-terminated s c-string.
    basic_string(const CharT* s)
       : base_t()
    {
-      this->priv_terminate_string();
+      BOOST_ASSERT(s != 0);
+      this->priv_short_terminate();
       this->assign(s, s + Traits::length(s));
    }
 
+   //! <b>Requires</b>: s points to an array of at least traits::length(s) + 1 elements of CharT.
+   //!
    //! <b>Effects</b>: Constructs a basic_string taking the allocator as parameter,
    //!   and is initialized by the null-terminated s c-string.
    basic_string(const CharT* s, const allocator_type& a)
       : base_t(a)
    {
-      this->priv_terminate_string();
+      BOOST_ASSERT(s != 0);
+      this->priv_short_terminate();
       this->assign(s, s + Traits::length(s));
    }
 
@@ -809,7 +1001,7 @@ class basic_string
    basic_string(size_type n, CharT c)
       : base_t()
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       this->assign(n, c);
    }
 
@@ -818,45 +1010,49 @@ class basic_string
    basic_string(size_type n, CharT c, const allocator_type& a)
       : base_t(a)
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       this->assign(n, c);
    }
 
    //! <b>Effects</b>: Constructs a basic_string with a default-constructed allocator,
    //!   and is initialized by n default-initialized characters.
    basic_string(size_type n, default_init_t)
-      : base_t(n + 1)
+      : base_t(n)
    {
-      this->priv_size(n);
-      this->priv_terminate_string();
+      this->priv_size_and_terminate(n);
    }
 
    //! <b>Effects</b>: Constructs a basic_string taking the allocator as parameter,
    //!   and is initialized by n default-initialized characters.
    basic_string(size_type n, default_init_t, const allocator_type& a)
-      : base_t(a, n + 1)
+      : base_t(a, n)
    {
-      this->priv_size(n);
-      this->priv_terminate_string();
+      this->priv_size_and_terminate(n);
    }
 
    //! <b>Effects</b>: Constructs a basic_string with a default-constructed allocator,
    //!   and a range of iterators.
    template <class InputIterator>
-   basic_string(InputIterator f, InputIterator l)
+   basic_string(InputIterator f, InputIterator l
+      BOOST_CONTAINER_DOCIGN(BOOST_MOVE_I typename dtl::disable_if_c
+         < dtl::is_convertible<InputIterator BOOST_MOVE_I size_type>::value
+         BOOST_MOVE_I dtl::nat >::type * = 0))
       : base_t()
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       this->assign(f, l);
    }
 
    //! <b>Effects</b>: Constructs a basic_string taking the allocator as parameter,
    //!   and a range of iterators.
    template <class InputIterator>
-   basic_string(InputIterator f, InputIterator l, const allocator_type& a)
+   basic_string(InputIterator f, InputIterator l, const allocator_type& a
+      BOOST_CONTAINER_DOCIGN(BOOST_MOVE_I typename dtl::disable_if_c
+         < dtl::is_convertible<InputIterator BOOST_MOVE_I size_type>::value
+         BOOST_MOVE_I dtl::nat >::type * = 0))
       : base_t(a)
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       this->assign(f, l);
    }
 
@@ -866,7 +1062,7 @@ class basic_string
    basic_string(std::initializer_list<value_type> il, const allocator_type& a = allocator_type())
       : base_t(a)
    {
-      this->priv_terminate_string();
+      this->priv_short_terminate();
       this->assign(il.begin(), il.end());
    }
    #endif
@@ -893,9 +1089,8 @@ class basic_string
             propagate_on_container_copy_assignment::value> flag;
          if(flag && this_alloc != x_alloc){
             if(!this->is_short()){
-               this->deallocate_block();
-               this->assure_short();
-               Traits::assign(*this->priv_addr(), CharT(0));
+               this->priv_long_to_short();
+               Traits::assign(*this->priv_short_addr(), CharT(0));
                this->priv_short_size(0);
             }
          }
@@ -932,7 +1127,9 @@ class basic_string
    //! <b>Effects</b>: Assignment from a null-terminated c-string.
    //!
    basic_string& operator=(const CharT* s)
-   { return this->assign(s, s + Traits::length(s)); }
+   {
+      return this->assign(s); // assign checks for s != 0
+   }
 
    //! <b>Effects</b>: Returns *this = basic_string(1, c).
    //!
@@ -959,7 +1156,7 @@ class basic_string
    //! <b>Throws</b>: If allocator's copy constructor throws.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       allocator_type get_allocator() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->alloc(); }
 
@@ -970,7 +1167,7 @@ class basic_string
    //! <b>Complexity</b>: Constant.
    //!
    //! <b>Note</b>: Non-standard extension.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       stored_allocator_type &get_stored_allocator() BOOST_NOEXCEPT_OR_NOTHROW
    {  return this->alloc(); }
 
@@ -981,7 +1178,7 @@ class basic_string
    //! <b>Complexity</b>: Constant.
    //!
    //! <b>Note</b>: Non-standard extension.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const stored_allocator_type &get_stored_allocator() const BOOST_NOEXCEPT_OR_NOTHROW
    {  return this->alloc(); }
 
@@ -996,7 +1193,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       iterator begin() BOOST_NOEXCEPT_OR_NOTHROW
    { return this->priv_addr(); }
 
@@ -1005,7 +1202,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_iterator begin() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->priv_addr(); }
 
@@ -1014,7 +1211,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       iterator end() BOOST_NOEXCEPT_OR_NOTHROW
    { return this->priv_end_addr(); }
 
@@ -1023,7 +1220,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_iterator end() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->priv_end_addr(); }
 
@@ -1033,7 +1230,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       reverse_iterator rbegin()  BOOST_NOEXCEPT_OR_NOTHROW
    { return reverse_iterator(this->priv_end_addr()); }
 
@@ -1043,7 +1240,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_reverse_iterator rbegin() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->crbegin(); }
 
@@ -1053,7 +1250,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       reverse_iterator rend()  BOOST_NOEXCEPT_OR_NOTHROW
    { return reverse_iterator(this->priv_addr()); }
 
@@ -1063,7 +1260,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_reverse_iterator rend() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->crend(); }
 
@@ -1072,7 +1269,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_iterator cbegin() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->priv_addr(); }
 
@@ -1081,7 +1278,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_iterator cend() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->priv_end_addr(); }
 
@@ -1091,7 +1288,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_reverse_iterator crbegin() const BOOST_NOEXCEPT_OR_NOTHROW
    { return const_reverse_iterator(this->priv_end_addr()); }
 
@@ -1101,7 +1298,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_reverse_iterator crend() const BOOST_NOEXCEPT_OR_NOTHROW
    { return const_reverse_iterator(this->priv_addr()); }
 
@@ -1116,7 +1313,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       bool empty() const BOOST_NOEXCEPT_OR_NOTHROW
    { return !this->priv_size(); }
 
@@ -1125,7 +1322,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type size() const    BOOST_NOEXCEPT_OR_NOTHROW
    { return this->priv_size(); }
 
@@ -1134,7 +1331,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type length() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->size(); }
 
@@ -1143,7 +1340,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type max_size() const BOOST_NOEXCEPT_OR_NOTHROW
    { return base_t::max_size(); }
 
@@ -1184,8 +1381,7 @@ class basic_string
          this->erase(this->begin() + difference_type(n), this->end());
       else{
          this->priv_reserve_no_null_end(n);
-         this->priv_size(n);
-         this->priv_terminate_string();
+         this->priv_size_and_terminate(n);
       }
    }
 
@@ -1195,7 +1391,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type capacity() const BOOST_NOEXCEPT_OR_NOTHROW
    { return this->priv_capacity(); }
 
@@ -1216,15 +1412,15 @@ class basic_string
    //! <b>Complexity</b>: Linear to size().
    void shrink_to_fit()
    {
-      //Check if shrinking is possible
-      if(this->priv_storage() > InternalBufferChars){
+      //Check if shrinking is possible: only a dynamically allocated buffer can be shrunk
+      if(!this->is_short()){
+         //Dynamically allocated buffer attributes
+         const size_type long_size = this->priv_long_size();
          //Check if we should pass from dynamically allocated buffer
          //to the internal storage
-         if(this->priv_size() < InternalBufferChars){
-            //Dynamically allocated buffer attributes
+         if(long_size < InternalBufferChars){
             pointer   long_addr    = this->priv_long_addr();
             size_type long_storage = this->priv_long_storage();
-            size_type long_size    = this->priv_long_size();
             //Shrink from allocated buffer to the internal one, including trailing null
             Traits::copy( boost::movelib::to_raw_pointer(this->priv_short_addr())
                         , boost::movelib::to_raw_pointer(long_addr)
@@ -1232,6 +1428,7 @@ class basic_string
             BOOST_ASSERT(!this->is_short());
             this->destroy_long();
             this->construct_short();
+            this->priv_short_size(long_size);
             this->alloc().deallocate(long_addr, long_storage);
          }
          else{
@@ -1255,7 +1452,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       reference         front() BOOST_NOEXCEPT_OR_NOTHROW
    {
       BOOST_ASSERT(!this->empty());
@@ -1270,7 +1467,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_reference   front() const BOOST_NOEXCEPT_OR_NOTHROW
    {
       BOOST_ASSERT(!this->empty());
@@ -1285,7 +1482,7 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       reference         back() BOOST_NOEXCEPT_OR_NOTHROW
    {
       BOOST_ASSERT(!this->empty());
@@ -1300,14 +1497,14 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_reference   back()  const BOOST_NOEXCEPT_OR_NOTHROW
    {
       BOOST_ASSERT(!this->empty());
       return *(this->priv_addr() + (this->size() - 1u) );
    }
 
-   //! <b>Requires</b>: size() > n.
+   //! <b>Requires</b>: size() >= n.
    //!
    //! <b>Effects</b>: Returns a reference to the nth element
    //!   from the beginning of the container.
@@ -1315,14 +1512,14 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       reference operator[](size_type n) BOOST_NOEXCEPT_OR_NOTHROW
    {
-      BOOST_ASSERT(this->size() > n);
+      BOOST_ASSERT(this->size() >= n);
       return *(this->priv_addr() + difference_type(n));
    }
 
-   //! <b>Requires</b>: size() > n.
+   //! <b>Requires</b>: size() >= n.
    //!
    //! <b>Effects</b>: Returns a const reference to the nth element
    //!   from the beginning of the container.
@@ -1330,10 +1527,10 @@ class basic_string
    //! <b>Throws</b>: Nothing.
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_reference operator[](size_type n) const BOOST_NOEXCEPT_OR_NOTHROW
    {
-      BOOST_ASSERT(this->size() > n);
+      BOOST_ASSERT(this->size() >= n);
       return *(this->priv_addr() + difference_type(n));
    }
 
@@ -1345,7 +1542,7 @@ class basic_string
    //! <b>Throws</b>: range_error if n >= size()
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       reference at(size_type n)
    {
       if (n >= this->size())
@@ -1361,7 +1558,7 @@ class basic_string
    //! <b>Throws</b>: range_error if n >= size()
    //!
    //! <b>Complexity</b>: Constant.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const_reference at(size_type n) const {
       if (n >= this->size())
          throw_out_of_range("basic_string::at invalid subscript");
@@ -1392,7 +1589,9 @@ class basic_string
    //!
    //! <b>Returns</b>: *this
    basic_string& operator+=(const CharT* s)
-   {  return this->append(s); }
+   {
+      return this->append(s); //append checks for s != 0
+   }
 
    //! <b>Effects</b>: Calls append(1, c).
    //!
@@ -1437,7 +1636,24 @@ class basic_string
                           s.begin() + pos + dtl::min_value(n, s.size() - pos));
    }
 
+   //! <b>Requires</b>: pos <= sv.size()
+   //!
+   //! <b>Effects</b>: Determines the effective length rlen of the string to append
+   //! as the smaller of n and sv.size() - pos and calls append(sv.data() + pos, rlen).
+   //!
+   //! <b>Throws</b>: If memory allocation throws and out_of_range if pos > sv.size()
+   //!
+   //! <b>Returns</b>: *this
+   template<template<class, class> class BasicStringView>   
+   basic_string& append(BasicStringView<CharT, Traits> sv, size_type pos, size_type n = npos)
+   {
+      if (pos > sv.size())
+         throw_out_of_range("basic_string::append out of range position");
+      return this->append(sv.data() + pos, dtl::min_value(n, size_type(sv.size() - pos)));
+   }
+
    //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
    //!
    //! <b>Effects</b>: The function replaces the string controlled by *this with
    //!   a string of length size() + n whose irst size() elements are a copy of the
@@ -1448,7 +1664,10 @@ class basic_string
    //!
    //! <b>Returns</b>: *this
    basic_string& append(const CharT* s, size_type n)
-   {  return this->append(s, s + difference_type(n));  }
+   {
+      BOOST_ASSERT(s != 0 || n == 0);
+      return this->append(s, s + difference_type(n));
+   }
 
    //! <b>Requires</b>: s points to an array of at least traits::length(s) + 1 elements of CharT.
    //!
@@ -1456,7 +1675,10 @@ class basic_string
    //!
    //! <b>Returns</b>: *this
    basic_string& append(const CharT* s)
-   {  return this->append(s, s + Traits::length(s));  }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->append(s, s + Traits::length(s));
+   }
 
    //! <b>Effects</b>: Equivalent to append(basic_string(n, c)).
    //!
@@ -1468,17 +1690,23 @@ class basic_string
    //!
    //! <b>Effects</b>: Equivalent to append(basic_string(first, last)).
    //!
+   //! <b>Throws</b>: If memory allocation throws, length_error if the new size is greater than
+   //!   max_size(), or if an operation on the iterators throws.
+   //!   If an exception is thrown, there are no effects (strong exception guarantee).
+   //!
    //! <b>Returns</b>: *this
    template <class InputIter>
    basic_string& append(InputIter first, InputIter last)
    {  this->insert(this->end(), first, last);   return *this;  }
 
    #if !defined(BOOST_NO_CXX11_HDR_INITIALIZER_LIST)
-   //! <b>Effects</b>: Returns append(il.begin(), il.size()).
+   //! <b>Effects</b>: Returns append(il.begin(), il.end()).
    //!
+   //! <b>Throws</b>: If memory allocation throws or length_error if the new size is greater than
+   //!   max_size(). If an exception is thrown, there are no effects (strong exception guarantee).
    basic_string& append(std::initializer_list<CharT> il)
    {
-      return this->append(il.begin(), il.size());
+      return this->append(il.begin(), il.end());
    }
    #endif
 
@@ -1486,12 +1714,13 @@ class basic_string
    //!
    void push_back(CharT c)
    {
-      const size_type old_size = this->priv_size();
-      if (old_size < this->capacity()){
-         const pointer addr = this->priv_addr();
+      pointer   addr;
+      size_type old_size, storage;
+      const bool short_repr = this->priv_repr_data(addr, old_size, storage);
+      if (old_size < size_type(storage - 1u)){
          this->priv_construct_null(addr + difference_type(old_size + 1u));
          Traits::assign(addr[difference_type(old_size)], c);
-         this->priv_size(old_size+1u);
+         this->priv_size(short_repr, old_size+1u);
       }
       else{
          //No enough memory, insert a new object at the end
@@ -1499,11 +1728,22 @@ class basic_string
       }
    }
 
-   //! <b>Effects</b>: Equivalent to assign(str, 0, npos).
+   //! <b>Effects</b>: return *this = s;
    //!
    //! <b>Returns</b>: *this
    basic_string& assign(const basic_string& s)
    {  return this->operator=(s); }
+
+   //! <b>Effects</b>: return *this = move(s);
+   //!
+   //! <b>Throws</b>: If the move assignment throws: if allocator_traits_type::propagate_on_container_move_assignment
+   //!   is false and the allocators are not equal, the characters are copied, which can allocate.
+   //!
+   //! <b>Returns</b>: *this
+   basic_string& assign(BOOST_RV_REF(basic_string) s)
+      BOOST_NOEXCEPT_IF(allocator_traits_type::propagate_on_container_move_assignment::value
+                        || allocator_traits_type::is_always_equal::value)
+   {  return this->operator=(boost::move(s)); }
 
    //! <b>Effects</b>: Equivalent to return assign(sv.data(), sv.size()).
    //!
@@ -1512,15 +1752,21 @@ class basic_string
    basic_string& assign(BasicStringView<CharT, Traits> sv)
    {  return this->operator=(sv); }
 
-   //! <b>Effects</b>: The function replaces the string controlled by *this
-   //!    with a string of length str.size() whose elements are a copy of the string
-   //!   controlled by str. Leaves str in a valid but unspecified state.
+   //! <b>Requires</b>: pos <= sv.size()
    //!
-   //! <b>Throws</b>: Nothing
+   //! <b>Effects</b>: Determines the effective length rlen of the string to assign as
+   //!   the smaller of n and sv.size() - pos and calls assign(sv.data() + pos rlen).
+   //!
+   //! <b>Throws</b>: If memory allocation throws or out_of_range if pos > sv.size().
    //!
    //! <b>Returns</b>: *this
-   basic_string& assign(BOOST_RV_REF(basic_string) ms) BOOST_NOEXCEPT_OR_NOTHROW
-   {  return this->swap_data(ms), *this;  }
+   template<template <class, class> class BasicStringView>
+   basic_string& assign(BasicStringView<CharT, Traits> sv, size_type pos, size_type n = npos)
+   {
+      if (pos > sv.size())
+         throw_out_of_range("basic_string::assign out of range position");
+      return this->assign(sv.data() + pos, dtl::min_value(n, size_type(sv.size() - pos)));
+   }
 
    //! <b>Requires</b>: pos <= str.size()
    //!
@@ -1530,7 +1776,7 @@ class basic_string
    //! <b>Throws</b>: If memory allocation throws or out_of_range if pos > str.size().
    //!
    //! <b>Returns</b>: *this
-   basic_string& assign(const basic_string& s, size_type pos, size_type n)
+   basic_string& assign(const basic_string& s, size_type pos, size_type n = npos)
    {
       if (pos > s.size())
          throw_out_of_range("basic_string::assign out of range position");
@@ -1539,6 +1785,7 @@ class basic_string
    }
 
    //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
    //!
    //! <b>Effects</b>: Replaces the string controlled by *this with a string of
    //! length n whose elements are a copy of those pointed to by s.
@@ -1547,7 +1794,14 @@ class basic_string
    //!
    //! <b>Returns</b>: *this
    basic_string& assign(const CharT* s, size_type n)
-   {  return this->assign(s, s + difference_type(n));   }
+   {
+      BOOST_ASSERT(s != 0 || n == 0);
+      if(n == 0){
+         this->clear();
+         return *this;
+      }
+      return this->assign(s, s + difference_type(n));
+   }
 
    //! <b>Requires</b>: s points to an array of at least traits::length(s) + 1 elements of CharT.
    //!
@@ -1555,7 +1809,10 @@ class basic_string
    //!
    //! <b>Returns</b>: *this
    basic_string& assign(const CharT* s)
-   { return this->assign(s, s + Traits::length(s)); }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->assign(s, s + Traits::length(s));
+   }
 
    //! <b>Effects</b>: Equivalent to assign(basic_string(n, c)).
    //!
@@ -1570,46 +1827,76 @@ class basic_string
     {
        size_type n = static_cast<size_type>(last - first);
        this->reserve(n);
-       CharT* ptr = boost::movelib::to_raw_pointer(this->priv_addr());
-       Traits::copy(ptr, first, n);
+       pointer   addr;
+       size_type old_size, storage;
+       const bool short_repr = this->priv_repr_data(addr, old_size, storage);
+       CharT* const ptr = boost::movelib::to_raw_pointer(addr);
+       //[first, last) can be a part of *this (e.g. assign(s, pos, n)): if so, n <= size(),
+       //reserve() does not reallocate and the ranges can overlap.
+       dtl::string_traits_move<Traits>(ptr, first, n);
        this->priv_construct_null(ptr + difference_type(n));
-       this->priv_size(n);
+       this->priv_size(short_repr, n);
        return *this;
     }
 
    //! <b>Effects</b>: Equivalent to assign(basic_string(first, last)).
    //!
+   //! <b>Throws</b>: If memory allocation throws, length_error if the new size is greater than
+   //!   max_size(), or if an operation on the iterators throws.
+   //!   If an exception is thrown, there are no effects (strong exception guarantee).
+   //!
    //! <b>Returns</b>: *this
    template <class InputIter>
    basic_string& assign(InputIter first, InputIter last
       #if !defined(BOOST_CONTAINER_DOXYGEN_INVOKED)
-      , typename dtl::disable_if_convertible<InputIter, size_type>::type * = 0
+      , typename dtl::disable_if_or
+         < void
+         , dtl::is_convertible<InputIter, size_type>
+         , dtl::is_not_input_iterator<InputIter>
+         >::type * = 0
       #endif
       )
    {
-      size_type cur = 0;
-      const pointer addr = this->priv_addr();
-      CharT *ptr = boost::movelib::to_raw_pointer(addr);
-      const size_type old_size = this->priv_size();
-      while (first != last && cur != old_size) {
-         Traits::assign(*ptr, *first);
-         ++first;
-         ++cur;
-         ++ptr;
+      const size_type old_size = this->size();
+      //Append the new characters after the old ones, then erase the old ones
+      BOOST_CONTAINER_TRY{
+         for ( ; first != last; ++first) {
+            this->push_back(*first);
+         }
       }
-      if (first == last)
-         this->erase(addr + difference_type(cur), addr + difference_type(old_size));
-      else
-         this->append(first, last);
+      BOOST_CONTAINER_CATCH(...){
+         //No effects: erase the new characters
+         this->erase(this->begin() + difference_type(old_size), this->end());
+         BOOST_CONTAINER_RETHROW
+      }
+      BOOST_CONTAINER_CATCH_END
+      this->erase(this->begin(), this->begin() + difference_type(old_size));
       return *this;
    }
 
+   #if !defined(BOOST_CONTAINER_DOXYGEN_INVOKED)
+   template <class ForwardIter>
+   basic_string& assign(ForwardIter first, ForwardIter last
+      , typename dtl::disable_if_or
+         < void
+         , dtl::is_convertible<ForwardIter, size_type>
+         , dtl::is_input_iterator<ForwardIter>
+         >::type * = 0
+      )
+   {
+      this->priv_replace_range(0u, this->size(), first, last, boost::container::iterator_udistance(first, last));
+      return *this;
+   }
+   #endif
+
    #if !defined(BOOST_NO_CXX11_HDR_INITIALIZER_LIST)
-   //! <b>Effects</b>: Returns assign(il.begin(), il.size()).
+   //! <b>Effects</b>: Returns assign(il.begin(), il.end()).
    //!
+   //! <b>Throws</b>: If memory allocation throws or length_error if the new size is greater than
+   //!   max_size(). If an exception is thrown, there are no effects (strong exception guarantee).
    basic_string& assign(std::initializer_list<CharT> il)
    {
-      return this->assign(il.begin(), il.size());
+      return this->assign(il.begin(), il.end());
    }
    #endif
 
@@ -1655,6 +1942,7 @@ class basic_string
    }
 
    //! <b>Requires</b>: s points to an array of at least n elements of CharT and pos <= size().
+   //!   If n is zero, s may be null.
    //!
    //! <b>Effects</b>: Replaces the string controlled by *this with a string of length size() + n
    //!   whose first pos elements are a copy of the initial elements of the original string
@@ -1667,6 +1955,7 @@ class basic_string
    //! <b>Returns</b>: *this
    basic_string& insert(size_type pos, const CharT* s, size_type n)
    {
+      BOOST_ASSERT(s != 0 || n == 0);
       if (pos > this->size())
          throw_out_of_range("basic_string::insert out of range position");
       if (this->size() > this->max_size() - n)
@@ -1685,6 +1974,7 @@ class basic_string
    //! <b>Returns</b>: *this
    basic_string& insert(size_type pos, const CharT* s)
    {
+      BOOST_ASSERT(s != 0);
       if (pos > this->size())
          throw_out_of_range("basic_string::insert out of range position");
       size_type len = Traits::length(s);
@@ -1716,6 +2006,31 @@ class basic_string
    basic_string& insert(size_type pos, BasicStringView<CharT, Traits> sv)
    {  return this->insert(pos, sv.data(), sv.size());  }
 
+
+   //! <b>Requires</b>: pos1 <= size() and pos2 <= sv.size()
+   //!
+   //! <b>Effects</b>: Determines the effective length rlen of the string to insert as
+   //!   the smaller of n and sv.size() - pos2 and calls insert(pos1, sv.data() + pos2, rlen).
+   //!
+   //! <b>Throws</b>: If memory allocation throws or out_of_range if pos1 > size() or pos2 > sv.size().
+   //!
+   //! <b>Returns</b>: *this
+   template<template<class, class> class BasicStringView>
+   basic_string& insert(size_type pos1, BasicStringView<CharT, Traits> sv, size_type pos2, size_type n = npos)
+   {
+      const size_type sz = this->size();
+      const size_type str_size = sv.size();
+      if (pos1 > sz || pos2 > str_size)
+         throw_out_of_range("basic_string::insert out of range position");
+      size_type len = dtl::min_value(n, str_size - pos2);
+      if (sz > this->max_size() - len)
+         throw_length_error("basic_string::insert max_size() exceeded");
+      const CharT *beg_ptr = sv.data() + pos2;
+      const CharT *end_ptr = beg_ptr + len;
+      this->insert(this->priv_addr() + pos1, beg_ptr, end_ptr);
+      return *this;
+   }
+
    //! <b>Requires</b>: p is a valid iterator on *this.
    //!
    //! <b>Effects</b>: inserts a copy of c before the character referred to by p.
@@ -1740,6 +2055,10 @@ class basic_string
    //!
    //! <b>Effects</b>: Equivalent to insert(p - begin(), basic_string(first, last)).
    //!
+   //! <b>Throws</b>: If memory allocation throws, length_error if the new size is greater than
+   //!   max_size(), or if an operation on the iterators throws.
+   //!   If an exception is thrown, there are no effects (strong exception guarantee).
+   //!
    //! <b>Returns</b>: an iterator to the first inserted element or p if first == last.
    template <class InputIter>
    iterator insert(const_iterator p, InputIter first, InputIter last
@@ -1752,10 +2071,21 @@ class basic_string
       #endif
       )
    {
-      const size_type n_pos = p - this->cbegin();
-      for ( ; first != last; ++first, ++p) {
-         p = this->insert(p, *first);
+      const size_type n_pos = size_type(p - this->cbegin());
+      const size_type old_size = this->size();
+      //Append the new characters and rotate them
+      BOOST_CONTAINER_TRY{
+         for ( ; first != last; ++first) {
+            this->push_back(*first);
+         }
       }
+      BOOST_CONTAINER_CATCH(...){
+         this->erase(this->begin() + difference_type(old_size), this->end());
+         BOOST_CONTAINER_RETHROW
+      }
+      BOOST_CONTAINER_CATCH_END
+      boost::movelib::rotate_gcd
+         (this->begin() + difference_type(n_pos), this->begin() + difference_type(old_size), this->end());
       return this->begin() + difference_type(n_pos);
    }
 
@@ -1771,106 +2101,7 @@ class basic_string
    {
       const size_type n_pos = size_type(p - this->cbegin());
       if (first != last) {
-         const size_type n = boost::container::iterator_udistance(first, last);
-         const size_type old_size = this->priv_size();
-         const size_type remaining = this->capacity() - old_size;
-         const pointer old_start = this->priv_addr();
-         bool enough_capacity = false;
-         size_type new_cap = 0;
-
-         //Check if we have enough capacity
-         pointer hint = pointer();
-         pointer allocation_ret = pointer();
-         if (remaining >= n){
-            enough_capacity = true;
-         }
-         else {
-            //Otherwise expand current buffer or allocate new storage
-            new_cap  = this->next_capacity(n);
-            hint = old_start;
-            allocation_ret = this->allocation_command
-                  (allocate_new | expand_fwd | expand_bwd, old_size + n + 1u, new_cap, hint);
-
-            //Check forward expansion
-            if(old_start == allocation_ret){
-               enough_capacity = true;
-               this->priv_storage(new_cap);
-            }
-         }
-
-         //Reuse same buffer
-         if(enough_capacity){
-            const size_type elems_after = old_size - size_type(p - old_start);
-            const size_type old_length = old_size;
-            size_type new_size = 0;
-            if (elems_after >= n) {
-               const pointer pointer_past_last = old_start + difference_type(old_size + 1u);
-               priv_uninitialized_copy(old_start + difference_type(old_size - n + 1u),
-                                       pointer_past_last, pointer_past_last);
-
-               Traits::move(const_cast<CharT*>(boost::movelib::to_raw_pointer(p + difference_type(n))),
-                           boost::movelib::to_raw_pointer(p),
-                           (elems_after - n) + 1u);
-               (priv_copy)(first, last, const_cast<CharT*>(boost::movelib::to_raw_pointer(p)));
-               new_size = old_size + n;
-            }
-            else {
-               ForwardIter mid = first;
-               boost::container::iterator_uadvance(mid, elems_after + 1u);
-
-               priv_uninitialized_copy(mid, last, old_start + difference_type(old_size + 1u));
-               const size_type newer_size = old_size + (n - elems_after);
-               this->priv_size(newer_size);
-               priv_uninitialized_copy
-                  (p, const_iterator(old_start + difference_type(old_length + 1u)),
-                  old_start + difference_type(newer_size));
-               (priv_copy)(first, mid, const_cast<CharT*>(boost::movelib::to_raw_pointer(p)));
-               new_size = newer_size + elems_after;
-            }
-            this->priv_size(new_size);
-            this->priv_construct_null(old_start + difference_type(new_size));
-         }
-         else{
-            pointer new_start = allocation_ret;
-            if(!hint){
-               //Copy data to new buffer
-               size_type new_length = 0;
-               //This can't throw, since characters are POD
-               new_length += priv_uninitialized_copy
-                              (const_iterator(old_start), p, new_start);
-               new_length += priv_uninitialized_copy
-                              (first, last, new_start + difference_type(new_length));
-               new_length += priv_uninitialized_copy
-                              (p, const_iterator(old_start + difference_type(old_size)),
-                              new_start + difference_type(new_length));
-               this->priv_construct_null(new_start + difference_type(new_length));
-
-               this->deallocate_block();
-               this->assure_long();
-               this->priv_long_addr(new_start);
-               this->priv_long_size(new_length);
-               this->priv_long_storage(new_cap);
-            }
-            else{
-               //value_type is POD, so backwards expansion is much easier
-               //than with vector<T>
-               value_type * const oldbuf     = boost::movelib::to_raw_pointer(old_start);
-               value_type * const newbuf     = boost::movelib::to_raw_pointer(new_start);
-               const value_type *const pos   = boost::movelib::to_raw_pointer(p);
-               const size_type before  = size_type(pos - oldbuf);
-
-               //First move old data
-               Traits::move(newbuf, oldbuf, before);
-               Traits::move(newbuf + difference_type(before + n), pos, old_size - before);
-               //Now initialize the new data
-               priv_uninitialized_copy(first, last, new_start + difference_type(before));
-               this->priv_construct_null(new_start + difference_type(old_size + n));
-               this->assure_long();
-               this->priv_long_addr(new_start);
-               this->priv_long_size(old_size + n);
-               this->priv_long_storage(new_cap);
-            }
-         }
+         this->priv_replace_range(n_pos, 0u, first, last, boost::container::iterator_udistance(first, last));
       }
       return this->begin() + difference_type(n_pos);
    }
@@ -1878,6 +2109,9 @@ class basic_string
 
    #if !defined(BOOST_NO_CXX11_HDR_INITIALIZER_LIST)
    //! <b>Effects</b>: As if by insert(p, il.begin(), il.end()).
+   //!
+   //! <b>Throws</b>: If memory allocation throws or length_error if the new size is greater than
+   //!   max_size(). If an exception is thrown, there are no effects (strong exception guarantee).
    //!
    //! <b>Returns</b>: An iterator which refers to the copy of the first inserted
    //!   character, or p if i1 is empty.
@@ -1929,11 +2163,13 @@ class basic_string
    {
       // The move includes the terminating null.
       CharT * const ptr = const_cast<CharT*>(boost::movelib::to_raw_pointer(p));
-      const size_type old_size = this->priv_size();
+      pointer   addr;
+      size_type old_size, storage;
+      const bool short_repr = this->priv_repr_data(addr, old_size, storage);
       Traits::move(ptr,
                    boost::movelib::to_raw_pointer(p + 1),
-                   old_size - size_type(p - this->priv_addr()));
-      this->priv_size(old_size-1u);
+                   old_size - size_type(p - addr));
+      this->priv_size(short_repr, old_size-1u);
       return iterator(ptr);
    }
 
@@ -1950,12 +2186,14 @@ class basic_string
       CharT * f = const_cast<CharT*>(boost::movelib::to_raw_pointer(first));
       if (first != last) { // The move includes the terminating null.
          const size_type num_erased = size_type(last - first);
-         const size_type old_size = this->priv_size();
+         pointer   addr;
+         size_type old_size, storage;
+         const bool short_repr = this->priv_repr_data(addr, old_size, storage);
          Traits::move(f,
                       boost::movelib::to_raw_pointer(last),
-                      old_size + 1u - size_type(last - this->priv_addr()));
+                      old_size + 1u - size_type(last - addr));
          const size_type new_length = old_size - num_erased;
-         this->priv_size(new_length);
+         this->priv_size(short_repr, new_length);
       }
       return iterator(f);
    }
@@ -1989,7 +2227,7 @@ class basic_string
       if (pos1 > this->size())
          throw_out_of_range("basic_string::replace out of range position");
       const size_type len = dtl::min_value(n1, this->size() - pos1);
-      if (this->size() - len >= this->max_size() - str.size())
+      if (this->size() - len > this->max_size() - str.size())
          throw_length_error("basic_string::replace max_size() exceeded");
       const pointer addr = this->priv_addr();
       return this->replace( const_iterator(addr + difference_type(pos1))
@@ -2038,9 +2276,10 @@ class basic_string
    }
 
    //! <b>Requires</b>: pos1 <= size() and s points to an array of at least n2 elements of CharT.
+   //!   If n2 is zero, s may be null.
    //!
    //! <b>Effects</b>: Determines the effective length xlen of the string to be removed as the
-   //!   smaller of n1 and size() - pos1. If size() - xlen >= max_size() - n2 throws length_error.
+   //!   smaller of n1 and size() - pos1. If size() - xlen > max_size() - n2 throws length_error.
    //!   Otherwise, the function replaces the string controlled by *this with a string of
    //!   length size() - xlen + n2 whose first pos1 elements are a copy of the initial elements
    //!   of the original string controlled by *this, whose next n2 elements are a copy of the
@@ -2053,11 +2292,12 @@ class basic_string
    //! <b>Returns</b>: *this
    basic_string& replace(size_type pos1, size_type n1, const CharT* s, size_type n2)
    {
+      BOOST_ASSERT(s != 0 || n2 == 0);
       if (pos1 > this->size())
          throw_out_of_range("basic_string::replace out of range position");
       const size_type len = dtl::min_value(n1, this->size() - pos1);
       const size_type max_sz = this->max_size();
-      if (n2 > max_sz || (this->size() - len) >= (max_sz - n2))
+      if (n2 > max_sz || (this->size() - len) > (max_sz - n2))
          throw_length_error("basic_string::replace max_size() exceeded");
       const pointer addr = this->priv_addr() + pos1;
       return this->replace(addr, addr + difference_type(len), s, s + difference_type(n2));
@@ -2066,7 +2306,7 @@ class basic_string
    //! <b>Requires</b>: pos1 <= size() and s points to an array of at least n2 elements of CharT.
    //!
    //! <b>Effects</b>: Determines the effective length xlen of the string to be removed as the smaller
-   //! of n1 and size() - pos1. If size() - xlen >= max_size() - n2 throws length_error. Otherwise,
+   //! of n1 and size() - pos1. If size() - xlen > max_size() - n2 throws length_error. Otherwise,
    //! the function replaces the string controlled by *this with a string of length size() - xlen + n2
    //! whose first pos1 elements are a copy of the initial elements of the original string controlled
    //! by *this, whose next n2 elements are a copy of the initial n2 elements of s, and whose
@@ -2079,6 +2319,7 @@ class basic_string
    //! <b>Returns</b>: *this
    inline basic_string& replace(size_type pos, size_type n1, const CharT* s)
    {
+      BOOST_ASSERT(s != 0);
       return this->replace(pos, n1, s, Traits::length(s));
    }
 
@@ -2095,7 +2336,7 @@ class basic_string
       if (pos1 > this->size())
          throw_out_of_range("basic_string::replace out of range position");
       const size_type len = dtl::min_value(n1, this->size() - pos1);
-      if (n2 > this->max_size() || this->size() - len >= this->max_size() - n2)
+      if (n2 > this->max_size() || this->size() - len > this->max_size() - n2)
          throw_length_error("basic_string::replace max_size() exceeded");
       const pointer addr    = this->priv_addr();
       return this->replace(addr + difference_type(pos1), addr + difference_type(pos1 + len), n2, c);
@@ -2120,7 +2361,10 @@ class basic_string
    //!
    //! <b>Returns</b>: *this
    inline basic_string& replace(const_iterator i1, const_iterator i2, const CharT* s, size_type n)
-   { return this->replace(i1, i2, s, s + difference_type(n)); }
+   {
+      BOOST_ASSERT(s != 0 || n == 0);
+      return this->replace(i1, i2, s, s + difference_type(n));
+   }
 
    //! <b>Requires</b>: [begin(),i1) and [i1,i2) are valid ranges and s points to an
    //!   array of at least traits::length(s) + 1 elements of CharT.
@@ -2131,7 +2375,10 @@ class basic_string
    //!
    //! <b>Returns</b>: *this
    inline basic_string& replace(const_iterator i1, const_iterator i2, const CharT* s)
-   {  return this->replace(i1, i2, s, s + Traits::length(s));   }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->replace(i1, i2, s, s + Traits::length(s));
+   }
 
    //! <b>Requires</b>: [begin(),i1) and [i1,i2) are valid ranges.
    //!
@@ -2158,7 +2405,9 @@ class basic_string
    //!
    //! <b>Effects</b>: Calls replace(i1 - begin(), i2 - i1, basic_string(j1, j2)).
    //!
-   //! <b>Throws</b>: if memory allocation throws
+   //! <b>Throws</b>: If memory allocation throws, length_error if the new size is greater than
+   //!   max_size(), or if an operation on the iterators throws.
+   //!   If an exception is thrown, there are no effects (strong exception guarantee).
    //!
    //! <b>Returns</b>: *this
    template <class InputIter>
@@ -2167,19 +2416,17 @@ class basic_string
       , typename dtl::disable_if_or
          < void
          , dtl::is_convertible<InputIter, size_type>
-         , dtl::is_input_iterator<InputIter>
+         , dtl::is_not_input_iterator<InputIter>
          >::type * = 0
       #endif
       )
    {
-      for ( ; i1 != i2 && j1 != j2; ++i1, ++j1){
-         Traits::assign(*const_cast<CharT*>(boost::movelib::to_raw_pointer(i1)), *j1);
-      }
-
-      if (j1 == j2)
-         this->erase(i1, i2);
-      else
-         this->insert(i2, j1, j2);
+      //Insert the new characters after [i1, i2) (linear and with no effects if an
+      //exception is thrown), then erase [i1, i2), which can't throw
+      const difference_type pos = i1 - this->cbegin();
+      const difference_type n1  = i2 - i1;
+      this->insert(i2, j1, j2);
+      this->erase(this->begin() + pos, this->begin() + (pos + n1));
       return *this;
    }
 
@@ -2189,22 +2436,13 @@ class basic_string
       , typename dtl::disable_if_or
          < void
          , dtl::is_convertible<ForwardIter, size_type>
-         , dtl::is_not_input_iterator<ForwardIter>
+         , dtl::is_input_iterator<ForwardIter>
          >::type * = 0
       )
    {
-      difference_type n = boost::container::iterator_distance(j1, j2);
-      const difference_type len = i2 - i1;
-      if (len >= n) {
-         this->priv_copy(j1, j2, const_cast<CharT*>(boost::movelib::to_raw_pointer(i1)));
-         this->erase(i1 + difference_type(n), i2);
-      }
-      else {
-         ForwardIter m = j1;
-         boost::container::iterator_advance(m, len);
-         this->priv_copy(j1, m, const_cast<CharT*>(boost::movelib::to_raw_pointer(i1)));
-         this->insert(i2, m, j2);
-      }
+      this->priv_replace_range
+         ( size_type(i1 - this->cbegin()), size_type(i2 - i1)
+         , j1, j2, boost::container::iterator_udistance(j1, j2));
       return *this;
    }
    #endif
@@ -2224,14 +2462,15 @@ class basic_string
    #if !defined(BOOST_NO_CXX11_HDR_INITIALIZER_LIST)
    //! <b>Requires</b>: [begin(), i1) and [i1, i2) are valid ranges.
    //!
-   //! <b>Effects</b>: Calls replace(i1 - begin(), i2 - i1, il.begin(), il.size()).
+   //! <b>Effects</b>: Calls replace(i1, i2, il.begin(), il.end()).
+   //!
+   //! <b>Throws</b>: If memory allocation throws or length_error if the new size is greater than
+   //!   max_size(). If an exception is thrown, there are no effects (strong exception guarantee).
    //!
    //! <b>Returns</b>: *this.
    inline basic_string& replace(const_iterator i1, const_iterator i2, std::initializer_list<CharT> il)
    {
-      return this->replace( static_cast<size_type>(i1 - this->cbegin())
-                          , static_cast<size_type>(i2 - i1)
-                          , il.begin(), il.size());
+      return this->replace(i1, i2, il.begin(), il.end());
    }
    #endif
 
@@ -2248,10 +2487,11 @@ class basic_string
    //! <b>Returns</b>: rlen
    size_type copy(CharT* s, size_type n, size_type pos = 0) const
    {
+      BOOST_ASSERT(s != 0 || n == 0);
       if (pos > this->size())
          throw_out_of_range("basic_string::copy out of range position");
       const size_type len = dtl::min_value(n, this->size() - pos);
-      Traits::copy(s, boost::movelib::to_raw_pointer(this->priv_addr() + pos), len);
+      dtl::string_traits_copy<Traits>(s, boost::movelib::to_raw_pointer(this->priv_addr() + pos), len);
       return len;
    }
 
@@ -2279,7 +2519,7 @@ class basic_string
    //! <b>Returns</b>: A pointer p such that p + i == &operator[](i) for each i in [0,size()].
    //!
    //! <b>Complexity</b>: constant time.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const CharT* c_str() const BOOST_NOEXCEPT_OR_NOTHROW
    {  return boost::movelib::to_raw_pointer(this->priv_addr()); }
 
@@ -2288,14 +2528,14 @@ class basic_string
    //! <b>Returns</b>: A pointer p such that p + i == &operator[](i) for each i in [0,size()].
    //!
    //! <b>Complexity</b>: constant time.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       const CharT* data()  const BOOST_NOEXCEPT_OR_NOTHROW
    {  return boost::movelib::to_raw_pointer(this->priv_addr()); }
 
    //! <b>Returns</b>: A pointer p such that p + i == &operator[](i) for each i in [0,size()].
    //!
    //! <b>Complexity</b>: constant time.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       CharT* data()  BOOST_NOEXCEPT_OR_NOTHROW
    {  return boost::movelib::to_raw_pointer(this->priv_addr()); }
 
@@ -2315,7 +2555,7 @@ class basic_string
    //! <b>Note</b>: This function is available to write portable code for compilers
    //!   that don't support templated conversion operators.
    template<class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       BasicStringView to_view() const BOOST_NOEXCEPT_OR_NOTHROW
    { return BasicStringView(this->data(), this->size()); }
 
@@ -2333,7 +2573,7 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find(const basic_string& s, size_type pos = 0) const
    { return find(s.c_str(), pos, s.size()); }
 
@@ -2346,20 +2586,24 @@ class basic_string
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find(BasicStringView<CharT, Traits> sv, size_type pos = 0) const
    { return this->find(sv.data(), pos, sv.size()); }
 
    //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
    //!
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find(basic_string<CharT,traits,allocator_type>(s,n),pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find(const CharT* s, size_type pos, size_type n) const
    {
-      if (pos + n > this->size())
+      BOOST_ASSERT(s != 0 || n == 0);
+      if (pos > this->size() || n > this->size() - pos)
          return npos;
+      else if (!n)   //An empty string is found at pos
+         return pos;
       else {
          const pointer addr = this->priv_addr();
          pointer finish = addr + difference_type(this->priv_size());
@@ -2376,14 +2620,17 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find(basic_string(s), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find(const CharT* s, size_type pos = 0) const
-   { return this->find(s, pos, Traits::length(s)); }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->find(s, pos, Traits::length(s));
+   }
 
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find(basic_string<CharT,traits,allocator_type>(1,c), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find(CharT c, size_type pos = 0) const
    {
       const size_type sz = this->size();
@@ -2407,7 +2654,7 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type rfind(const basic_string& str, size_type pos = npos) const
       { return this->rfind(str.c_str(), pos, str.size()); }
 
@@ -2420,18 +2667,20 @@ class basic_string
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type rfind(BasicStringView<CharT, Traits> sv, size_type pos = npos) const
       { return this->rfind(sv.data(), pos, sv.size()); }
 
    //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
    //!
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: rfind(basic_string(s, n), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type rfind(const CharT* s, size_type pos, size_type n) const
    {
+      BOOST_ASSERT(s != 0 || n == 0);
       const size_type len = this->size();
 
       if (n > len)
@@ -2452,14 +2701,17 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: rfind(basic_string(s), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type rfind(const CharT* s, size_type pos = npos) const
-      { return this->rfind(s, pos, Traits::length(s)); }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->rfind(s, pos, Traits::length(s));
+   }
 
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: rfind(basic_string<CharT,traits,allocator_type>(1,c),pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type rfind(CharT c, size_type pos = npos) const
    {
       const size_type len = this->size();
@@ -2482,7 +2734,7 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_of(const basic_string& str, size_type pos = 0) const
       { return this->find_first_of(str.c_str(), pos, str.size()); }
 
@@ -2494,18 +2746,20 @@ class basic_string
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_of(BasicStringView<CharT, Traits> sv, size_type pos = 0) const
       { return this->find_first_of(sv.data(), pos, sv.size()); }
 
    //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
    //!
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_first_of(basic_string(s, n), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_of(const CharT* s, size_type pos, size_type n) const
    {
+      BOOST_ASSERT(s != 0 || n == 0);
       const size_type sz = this->size();
       if (pos >= sz)
          return npos;
@@ -2523,16 +2777,19 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_first_of(basic_string(s), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_of(const CharT* s, size_type pos = 0) const
-      { return this->find_first_of(s, pos, Traits::length(s)); }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->find_first_of(s, pos, Traits::length(s));
+   }
 
    //! <b>Requires</b>: s points to an array of at least traits::length(s) + 1 elements of CharT.
    //!
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_first_of(basic_string<CharT,traits,allocator_type>(1,c), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_of(CharT c, size_type pos = 0) const
     { return this->find(c, pos); }
 
@@ -2543,7 +2800,7 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_of(const basic_string& str, size_type pos = npos) const
       { return this->find_last_of(str.c_str(), pos, str.size()); }
 
@@ -2555,18 +2812,20 @@ class basic_string
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_of(BasicStringView<CharT, Traits> sv, size_type pos = npos) const
       { return this->find_last_of(sv.data(), pos, sv.size()); }
 
    //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
    //!
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_last_of(basic_string(s, n), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_of(const CharT* s, size_type pos, size_type n) const
    {
+      BOOST_ASSERT(s != 0 || n == 0);
       const size_type len = this->size();
 
       if (len < 1)
@@ -2586,14 +2845,17 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_last_of(basic_string<CharT,traits,allocator_type>(1,c),pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_of(const CharT* s, size_type pos = npos) const
-      { return this->find_last_of(s, pos, Traits::length(s)); }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->find_last_of(s, pos, Traits::length(s));
+   }
 
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_last_of(basic_string(s), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_of(CharT c, size_type pos = npos) const
       {  return this->rfind(c, pos);   }
 
@@ -2605,7 +2867,7 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_not_of(const basic_string& str, size_type pos = 0) const
       { return this->find_first_not_of(str.c_str(), pos, str.size()); }
 
@@ -2618,7 +2880,7 @@ class basic_string
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_not_of(BasicStringView<CharT, Traits> sv, size_type pos = 0) const
       { return this->find_first_not_of(sv.data(), pos, sv.size()); }
 
@@ -2627,9 +2889,10 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_first_not_of(basic_string(s, n), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_not_of(const CharT* s, size_type pos, size_type n) const
    {
+      BOOST_ASSERT(s != 0 || n == 0);
       if (pos > this->size())
          return npos;
       else {
@@ -2646,14 +2909,17 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_first_not_of(basic_string(s), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_not_of(const CharT* s, size_type pos = 0) const
-      { return this->find_first_not_of(s, pos, Traits::length(s)); }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->find_first_not_of(s, pos, Traits::length(s));
+   }
 
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_first_not_of(basic_string(1, c), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_first_not_of(CharT c, size_type pos = 0) const
    {
       if (pos > this->size())
@@ -2675,7 +2941,7 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_not_of(const basic_string& str, size_type pos = npos) const
       { return this->find_last_not_of(str.c_str(), pos, str.size()); }
 
@@ -2687,18 +2953,20 @@ class basic_string
    //!
    //! <b>Returns</b>: xpos if the function can determine such a value for xpos. Otherwise, returns npos.
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_not_of(BasicStringView<CharT, Traits> sv, size_type pos = npos) const
       { return this->find_last_not_of(sv.data(), pos, sv.size()); }
 
    //! <b>Requires</b>: s points to an array of at least n elements of CharT.
+   //!   If n is zero, s may be null.
    //!
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_last_not_of(basic_string(s, n), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_not_of(const CharT* s, size_type pos, size_type n) const
    {
+      BOOST_ASSERT(s != 0 || n == 0);
       const size_type len = this->size();
 
       if (len < 1)
@@ -2717,14 +2985,17 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_last_not_of(basic_string(s), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_not_of(const CharT* s, size_type pos = npos) const
-      { return this->find_last_not_of(s, pos, Traits::length(s)); }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->find_last_not_of(s, pos, Traits::length(s));
+   }
 
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: find_last_not_of(basic_string(1, c), pos).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       size_type find_last_not_of(CharT c, size_type pos = npos) const
    {
       const size_type len = this->size();
@@ -2748,7 +3019,7 @@ class basic_string
    //! <b>Throws</b>: If memory allocation throws or out_of_range if pos > size().
    //!
    //! <b>Returns</b>: basic_string<CharT,traits,allocator_type>(data()+pos,rlen).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       basic_string substr(size_type pos = 0, size_type n = npos) const
    {
       if (pos > this->size())
@@ -2767,7 +3038,7 @@ class basic_string
    //! <b>Returns</b>: The nonzero result if the result of the comparison is nonzero.
    //!   Otherwise, returns a value < 0 if size() < str.size(), a 0 value if size() == str.size(),
    //!   and value > 0 if size() > str.size()
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       int compare(const basic_string& str) const
    {
       const pointer addr     = this->priv_addr();
@@ -2779,7 +3050,7 @@ class basic_string
    //!
    //! <b>Returns</b>: compare(basic_string(sv)).
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       int compare(BasicStringView<CharT,Traits> sv) const
    {
       const pointer addr = this->priv_addr();
@@ -2795,7 +3066,7 @@ class basic_string
    //! <b>Throws</b>: out_of_range if pos1 > size()
    //!
    //! <b>Returns</b>:basic_string(*this,pos1,n1).compare(str).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       int compare(size_type pos1, size_type n1, const basic_string& str) const
    {
       if (pos1 > this->size())
@@ -2813,13 +3084,13 @@ class basic_string
    //!
    //! <b>Returns</b>:basic_string(*this,pos1,n1).compare(sv).
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       int compare(size_type pos1, size_type n1, BasicStringView<CharT,Traits> sv) const
    {
       if (pos1 > this->size())
          throw_out_of_range("basic_string::compare out of range position");
       const pointer addr    = this->priv_addr() + pos1;
-      const CharT* str_addr = sv.data();
+      const CharT* const str_addr = sv.data();
       return this->s_compare(addr, addr + difference_type(dtl::min_value(n1, this->size() - pos1)),
                        str_addr, str_addr + sv.size());
    }
@@ -2832,7 +3103,7 @@ class basic_string
    //! <b>Throws</b>: out_of_range if pos1 > size() or pos2 > str.size()
    //!
    //! <b>Returns</b>: basic_string(*this, pos1, n1).compare(basic_string(str, pos2, n2)).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       int compare(size_type pos1, size_type n1, const basic_string& str, size_type pos2, size_type n2 = npos) const
    {
       if (pos1 > this->size() || pos2 > str.size())
@@ -2852,8 +3123,8 @@ class basic_string
    //!
    //! <b>Returns</b>: basic_string(*this, pos1, n1).compare(BasicStringView<CharT, Traits>(sv, pos2, n2)).
    template<template <class, class> class BasicStringView>
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
-      int compare(size_type pos1, size_type n1, BasicStringView<CharT,Traits> sv, size_type pos2, size_type n2) const
+   BOOST_CONTAINER_NODISCARD inline
+      int compare(size_type pos1, size_type n1, BasicStringView<CharT,Traits> sv, size_type pos2, size_type n2 = npos) const
    {
       if (pos1 > this->size() || pos2 > sv.size())
          throw_out_of_range("basic_string::compare out of range position");
@@ -2866,21 +3137,24 @@ class basic_string
    //! <b>Throws</b>: Nothing
    //!
    //! <b>Returns</b>: compare(basic_string(s)).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       int compare(const CharT* s) const
    {
-      const pointer addr = this->priv_addr();
+      BOOST_ASSERT(s != 0);
+      const_pointer const addr = this->priv_addr();
       return this->s_compare(addr, addr + difference_type(this->priv_size()), s, s + Traits::length(s));
    }
 
-   //! <b>Requires</b>: pos1 > size() and s points to an array of at least n2 elements of CharT.
+   //! <b>Requires</b>: pos1 <= size() and s points to an array of at least n2 elements of CharT.
+   //!   If n2 is zero, s may be null.
    //!
    //! <b>Throws</b>: out_of_range if pos1 > size()
    //!
    //! <b>Returns</b>: basic_string(*this, pos, n1).compare(basic_string(s, n2)).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       int compare(size_type pos1, size_type n1, const CharT* s, size_type n2) const
    {
+      BOOST_ASSERT(s != 0 || n2 == 0);
       if (pos1 > this->size())
          throw_out_of_range("basic_string::compare out of range position");
       const pointer addr = this->priv_addr();
@@ -2894,16 +3168,126 @@ class basic_string
    //! <b>Throws</b>: out_of_range if pos1 > size()
    //!
    //! <b>Returns</b>: basic_string(*this, pos, n1).compare(basic_string(s, n2)).
-   BOOST_CONTAINER_ATTRIBUTE_NODISCARD inline
+   BOOST_CONTAINER_NODISCARD inline
       int compare(size_type pos1, size_type n1, const CharT* s) const
-   {  return this->compare(pos1, n1, s, Traits::length(s)); }
+   {
+      BOOST_ASSERT(s != 0);
+      return this->compare(pos1, n1, s, Traits::length(s));
+   }
+
+   //! <b>Effects</b>: Equivalent to find(sv) != npos
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string contains the provided substring, false otherwise.
+   template<template <class, class> class BasicStringView>
+   BOOST_CONTAINER_NODISCARD inline
+      bool contains(BasicStringView<CharT, Traits> sv) const BOOST_NOEXCEPT
+   {  return this->find(sv) != npos; }
+
+   //! <b>Effects</b>: Equivalent to find(c) != npos
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string contains the provided substring, false otherwise.
+   BOOST_CONTAINER_NODISCARD inline
+      bool contains(CharT c) const BOOST_NOEXCEPT
+   {  return this->find(c) != npos; }
+
+   //! <b>Effects</b>: Equivalent to find(c) != npos
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string contains the provided substring, false otherwise.
+   BOOST_CONTAINER_NODISCARD inline
+      bool contains(const CharT* s) const BOOST_NOEXCEPT
+   {
+      return this->find(s) != npos; //find checks s != 0
+   }
+
+   //! <b>Effects</b>: Checks if the string begins with the given prefix
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string begins with the provided prefix, false otherwise.
+   template<template <class, class> class BasicStringView>
+   BOOST_CONTAINER_NODISCARD inline
+      bool starts_with(BasicStringView<CharT, Traits> sv) const BOOST_NOEXCEPT
+   {
+      const std::size_t s_sz = sv.size();
+      const std::size_t t_sz = this->size();
+      return t_sz >= s_sz && dtl::string_traits_compare<Traits>(this->data(), sv.data(), s_sz) == 0;
+   }
+
+   //! <b>Effects</b>: Checks if the string begins with the given prefix
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string begins with the provided prefix, false otherwise.
+   BOOST_CONTAINER_NODISCARD inline
+      bool starts_with(CharT c) const BOOST_NOEXCEPT
+   {  return !empty() && Traits::eq(front(), c);  }
+
+   //! <b>Effects</b>: Checks if the string begins with the given prefix
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string begins with the provided prefix, false otherwise.
+   BOOST_CONTAINER_NODISCARD inline
+      bool starts_with(const CharT* s) const BOOST_NOEXCEPT
+   {
+      BOOST_ASSERT(s != 0);
+      const std::size_t s_sz = Traits::length(s);
+      const std::size_t t_sz = this->size();
+      return t_sz >= s_sz && Traits::compare(this->data(), s, s_sz) == 0;
+   }
+
+   //! <b>Effects</b>: Checks if the string begins with the given suffix
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string begins with the provided suffix, false otherwise.
+   template<template <class, class> class BasicStringView>
+   BOOST_CONTAINER_NODISCARD inline
+      bool ends_with(BasicStringView<CharT, Traits> sv) const BOOST_NOEXCEPT
+   {
+      const std::size_t s_sz = sv.size();
+      const std::size_t t_sz = this->size();
+      return t_sz >= s_sz && dtl::string_traits_compare<Traits>(this->data() + std::ptrdiff_t(t_sz - s_sz), sv.data(), s_sz) == 0;
+   }
+
+   //! <b>Effects</b>: Checks if the string begins with the given suffix
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string begins with the provided suffix, false otherwise.
+   BOOST_CONTAINER_NODISCARD inline
+      bool ends_with(CharT c) const BOOST_NOEXCEPT
+   {  return !empty() && Traits::eq(back(), c);  }
+
+   //! <b>Effects</b>: Checks if the string begins with the given suffix
+   //!
+   //! <b>Throws</b>: Nothing
+   //!
+   //! <b>Returns</b>: true if the string begins with the provided suffix, false otherwise.
+   BOOST_CONTAINER_NODISCARD inline
+      bool ends_with(const CharT* s) const BOOST_NOEXCEPT
+   {
+      BOOST_ASSERT(s != 0);
+      const std::size_t s_sz = Traits::length(s);
+      const std::size_t t_sz = this->size();
+      return t_sz >= s_sz && Traits::compare(this->data() + std::ptrdiff_t(t_sz - s_sz), s, s_sz) == 0;
+   }
 
    #ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
    private:
    void priv_move_assign(BOOST_RV_REF(basic_string) x, dtl::bool_<true> /*steal_resources*/)
    {
-      //Destroy objects but retain memory in case x reuses it in the future
-      this->clear();
+      if(!this->is_short()){
+         this->priv_long_to_short();  //Free the memory with its current allocator
+      }
+      Traits::assign(*this->priv_short_addr(), CharT(0));
+      this->priv_short_size(0);
       //Move allocator if needed
       dtl::bool_<allocator_traits_type::
          propagate_on_container_move_assignment::value> flag;
@@ -2930,30 +3314,29 @@ class basic_string
          throw_length_error("basic_string::reserve max_size() exceeded");
       }
 
-      const bool do_alloc = this->capacity() < res_arg;
+      pointer   addr;
+      size_type old_size, old_storage;
+      const bool was_short = this->priv_repr_data(addr, old_size, old_storage);
+      const bool do_alloc = size_type(old_storage - 1u) < res_arg;
       if (do_alloc){
-         //size_type n = dtl::max_value(res_arg, this->size()) + 1;
          size_type n = res_arg + 1;
-         size_type new_cap = this->next_capacity(n);
+         //next_storage takes the number of characters to add to the current size
+         size_type new_storage = this->next_storage(size_type(res_arg - old_size), old_size, old_storage, this->priv_max_storage());
          pointer reuse = 0;
-         pointer new_start = this->allocation_command(allocate_new, n, new_cap, reuse);
+         pointer new_start = this->allocation_command(allocate_new, n, new_storage, reuse);
 
-         const pointer addr = this->priv_addr();
          size_type new_length = priv_uninitialized_copy
-            (addr, addr + difference_type(this->priv_size()), new_start);
-         this->deallocate_block();
-         this->assure_long();
-         this->priv_long_addr(new_start);
-         this->priv_long_size(new_length);
-         this->priv_storage(new_cap);
+            (addr, addr + difference_type(old_size), new_start);
+         this->priv_set_long_buffer(was_short, new_start, new_length, new_storage);
       }
       return do_alloc;
    }
 
    void priv_reserve(size_type res_arg)
    {
+      //After a reallocation the buffer is always dynamic
       if(this->priv_reserve_no_null_end(res_arg))
-         this->priv_terminate_string();
+         this->priv_construct_null(this->priv_long_addr() + difference_type(this->priv_long_size()));
    }
 
    template<class It1, class It2>
@@ -2961,9 +3344,8 @@ class basic_string
    {
       const std::size_t n1 = std::size_t(l1 - f1);
       const std::size_t n2 = std::size_t(l2 - f2);
-      const int cmp = Traits::compare(boost::movelib::to_raw_pointer(f1),
-                                      boost::movelib::to_raw_pointer(f2),
-                                      dtl::min_value(n1, n2));
+      const int cmp = dtl::string_traits_compare<Traits>
+         (boost::movelib::to_raw_pointer(f1), boost::movelib::to_raw_pointer(f2), dtl::min_value(n1, n2));
       return cmp != 0 ? cmp : (n1 < n2 ? -1 : (n1 > n2 ? 1 : 0));
    }
 
@@ -2984,10 +3366,10 @@ class basic_string
          const pointer ret = this->allocation_command(allocate_new, long_size+1, real_cap, reuse);
          //Copy and update
          Traits::copy( boost::movelib::to_raw_pointer(ret)
-                     , boost::movelib::to_raw_pointer(this->priv_long_addr())
+                     , boost::movelib::to_raw_pointer(long_addr)
                      , long_size+1);
          this->priv_long_addr(ret);
-         this->priv_storage(real_cap);
+         this->priv_long_storage(real_cap);
          //And release old buffer
          this->alloc().deallocate(long_addr, long_storage);
       }
@@ -3006,7 +3388,7 @@ class basic_string
       pointer hint = this->priv_long_addr();
       if(this->alloc().allocation_command
          ( shrink_in_place | nothrow_allocation, this->priv_long_storage(), received_size, hint)){
-         this->priv_storage(received_size);
+         this->priv_long_storage(received_size);
       }
    }
 
@@ -3018,7 +3400,32 @@ class basic_string
    inline void priv_terminate_string()
    {  this->priv_construct_null(this->priv_end_addr());  }
 
+   inline void priv_short_terminate()
+   {
+      BOOST_ASSERT(this->is_short());
+      this->priv_construct_null(this->priv_short_addr() + difference_type(this->priv_short_size()));
+   }
+
+   //Sets the size to n and writes the null terminator with only one is_short() test.
+   //Precondition: n <= capacity()
+   inline void priv_size_and_terminate(size_type n)
+   {
+      pointer   addr;
+      size_type old_size, storage;
+      const bool short_repr = this->priv_repr_data(addr, old_size, storage);
+      BOOST_ASSERT(n < storage);
+      this->priv_size(short_repr, n);
+      this->priv_construct_null(addr + difference_type(n));
+   }
+
+   //nvc++ (NVIDIA HPC SDK, at least up to 26.5) miscompiles the loop below when
+   //it is inlined at -O2/-fast. See:
+   //https://forums.developer.nvidia.com/t/nvc-26-5-o2-miscompilation-wrong-final-value-for-a-loop-counter-when-a-copy-loop-is-inlined/381529
+   #if defined(__NVCOMPILER)
+   template<class InpIt, class FwdIt> BOOST_NOINLINE
+   #else
    template<class InpIt, class FwdIt> inline
+   #endif
    size_type priv_uninitialized_copy(InpIt first, InpIt last, FwdIt dest)
    {
       //Save initial destination position
@@ -3037,8 +3444,194 @@ class basic_string
          Traits::assign(*result, *first);
    }
 
-   static inline void priv_copy(const CharT* first, const CharT* last, CharT* result)
-   {  Traits::copy(result, first, std::size_t(last - first));  }
+   static inline void priv_copy( const CharT* first, const CharT* last, CharT* result)
+   {  dtl::string_traits_copy<Traits>(result, first, std::size_t(last - first));  }
+
+   //True if reading [first, last) can throw or [first, last) is a part of *this.
+   //Then the characters must be read before the old characters move.
+   template<class ForwardIter>
+   static bool priv_is_throwing_or_aliased_source(ForwardIter, size_type, const CharT *, size_type)
+   {  return true;  }
+
+   static bool priv_is_throwing_or_aliased_source(const cvalue_iterator &, size_type, const CharT *, size_type)
+   {  return false;  }
+
+   static bool priv_is_throwing_or_aliased_source(const CharT *first, size_type n, const CharT *buf, size_type buf_size)
+   {  return n && first < buf + difference_type(buf_size + 1u) && buf < first + difference_type(n);  }
+
+   //True if [first, last) can be read through a const CharT pointer: contiguous iterators
+   //(including the allocator's pointer types) whose value type is CharT
+   template<class ForwardIter>
+   struct is_char_contiguous_iterator
+   {
+      BOOST_STATIC_CONSTEXPR bool value =
+         ( boost::movelib::is_contiguous_iterator<ForwardIter>::value
+         || dtl::is_same<ForwardIter, pointer>::value
+         || dtl::is_same<ForwardIter, const_pointer>::value )
+         && dtl::is_same<typename boost::container::iterator_traits<ForwardIter>::value_type, CharT>::value;
+   };
+
+   //Replaces the n1 characters at pos with the n characters of [first, last).
+   //Strong exception guarantee: *this is changed only after all characters are read and the
+   //memory is allocated. [first, last) can be a part of *this.
+   template<class ForwardIter>
+   BOOST_CONTAINER_FORCEINLINE void priv_replace_range(size_type pos, size_type n1, ForwardIter first, ForwardIter last, size_type n)
+   {
+      this->priv_replace_range(pos, n1, first, last, n, dtl::bool_<is_char_contiguous_iterator<ForwardIter>::value>());
+   }
+
+   //Contiguous iterators: read the characters through a pointer, which can't throw and
+   //can be checked for aliasing. Only an element (not an end iterator) is converted
+   template<class ForwardIter>
+   BOOST_CONTAINER_FORCEINLINE void priv_replace_range(size_type pos, size_type n1, ForwardIter first, ForwardIter, size_type n, dtl::true_)
+   {
+      const CharT * const f = n ? boost::movelib::iterator_to_raw_pointer(first) : static_cast<const CharT *>(0);
+      this->priv_replace_range_core(pos, n1, f, f + difference_type(n), n);
+   }
+
+   template<class ForwardIter>
+   BOOST_CONTAINER_FORCEINLINE void priv_replace_range(size_type pos, size_type n1, ForwardIter first, ForwardIter last, size_type n, dtl::false_)
+   {
+      this->priv_replace_range_core(pos, n1, first, last, n);
+   }
+
+   //This function has only the in-place code, so that it can be inlined.
+   template<class ForwardIter>
+   BOOST_CONTAINER_FORCEINLINE void priv_replace_range_core(size_type pos, size_type n1, ForwardIter first, ForwardIter last, size_type n)
+   {
+      pointer   old_start;
+      size_type old_size, old_storage;
+      const bool was_short = this->priv_repr_data(old_start, old_size, old_storage);
+      BOOST_ASSERT(pos <= old_size && n1 <= old_size - pos);
+      const size_type max_sz = this->max_size();
+      if (n > max_sz || (old_size - n1) > (max_sz - n))
+         throw_length_error("basic_string: max_size() exceeded");
+      const size_type new_size = old_size - n1 + n;
+      CharT * const old_buf    = boost::movelib::to_raw_pointer(old_start);
+      const bool throwing_or_aliased = priv_is_throwing_or_aliased_source(first, n, old_buf, old_size);
+      //Position of the temporary copy of [first, last): after both null terminators (old and new)
+      const size_type tmp_copy_pos = (new_size > old_size ? new_size : old_size) + 1u;
+      //A throwing or aliased source needs space for the temporary copy of the n characters at
+      //tmp_copy_pos. Other sources need space only for new_size characters and the null terminator
+      const size_type min_storage = throwing_or_aliased ? size_type(tmp_copy_pos + n) : size_type(new_size + 1u);
+      const bool fits_in_place = min_storage <= old_storage;
+
+      if (!fits_in_place && this->priv_replace_range_grow(pos, n1, first, last, n, min_storage, throwing_or_aliased)) {
+         return;
+      }
+
+      //In place (maybe after a forward expansion: the characters did not move)
+      const size_type tail = old_size - pos - n1;
+      if (throwing_or_aliased) {
+         //Make the temporary copy in the free capacity: if this throws, *this is not changed
+         priv_uninitialized_copy(first, last, old_buf + difference_type(tmp_copy_pos));
+      }
+      //Nothing below can throw
+      if (n != n1) {
+         Traits::move(old_buf + difference_type(pos + n), old_buf + difference_type(pos + n1), tail);
+      }
+      if (throwing_or_aliased) {
+         Traits::copy(old_buf + difference_type(pos), old_buf + difference_type(tmp_copy_pos), n);
+      }
+      else {
+         priv_copy(first, last, old_buf + difference_type(pos));
+      }
+      //A forward expansion is done only on a dynamic buffer, so the representation did not change
+      this->priv_size(was_short, new_size);
+      this->priv_construct_null(old_start + difference_type(new_size));
+   }
+
+   //Part of priv_replace_range when the free capacity is too small: the buffer has less than
+   //min_storage characters. Expands the buffer or allocates a new buffer. Returns false if the
+   //buffer was expanded forward (the characters did not move and the replacement must be done in
+   //place), else does the replacement and returns true.
+   template<class ForwardIter>
+   BOOST_CONTAINER_NOINLINE bool priv_replace_range_grow
+      ( size_type pos, size_type n1, ForwardIter first, ForwardIter last, size_type n
+      , size_type min_storage, bool throwing_or_aliased)
+   {
+      pointer   old_start;
+      size_type old_size, old_storage;
+      const bool was_short = this->priv_repr_data(old_start, old_size, old_storage);
+      const size_type new_size = old_size - n1 + n;
+      const size_type tail     = old_size - pos - n1;
+      CharT * const old_buf    = boost::movelib::to_raw_pointer(old_start);
+      //Grow from min_storage, so that the next operations also have free capacity
+      size_type new_storage = this->next_storage
+         (size_type(min_storage - 1u - old_size), old_size, old_storage, this->priv_max_storage());
+      if (new_storage <= InternalBufferChars)
+         new_storage = InternalBufferChars + 1u;
+      //The internal buffer can not be expanded.
+      //Backward expansion moves the old characters before [first, last) is read, so it is
+      //not used if reading [first, last) can throw or [first, last) is a part of *this
+      const allocation_type command = was_short ? allocate_new
+         : throwing_or_aliased ? (allocate_new | expand_fwd) : (allocate_new | expand_fwd | expand_bwd);
+      pointer reuse = was_short ? pointer() : old_start;
+      const pointer new_start = this->allocation_command(command, min_storage, new_storage, reuse);
+      BOOST_IF_CONSTEXPR(alloc_version::value != 1){
+         if (reuse) {
+            if (new_start == old_start) {
+               //Expanded forward: the buffer has at least min_storage characters
+               this->priv_long_storage(new_storage);
+               return false;
+            }
+            //Expanded backward (and maybe forward): nothing can throw.
+            //Move the prefix first: the new place of the tail can overlap the old prefix
+            CharT * const new_buf = boost::movelib::to_raw_pointer(new_start);
+            Traits::move(new_buf, old_buf, pos);
+            Traits::move(new_buf + difference_type(pos + n), old_buf + difference_type(pos + n1), tail);
+            priv_copy(first, last, new_buf + difference_type(pos));
+            this->priv_construct_null(new_start + difference_type(new_size));
+            this->priv_long_addr(new_start);
+            this->priv_long_size(new_size);
+            this->priv_long_storage(new_storage);
+            return true;
+         }
+      }
+      //New buffer: [first, last) is read before the old buffer is freed
+      CharT * const new_buf = boost::movelib::to_raw_pointer(new_start);
+      BOOST_CONTAINER_TRY{
+         priv_uninitialized_copy(first, last, new_buf + difference_type(pos));
+      }
+      BOOST_CONTAINER_CATCH(...){
+         this->deallocate(new_start, new_storage);
+         BOOST_CONTAINER_RETHROW
+      }
+      BOOST_CONTAINER_CATCH_END
+      Traits::copy(new_buf, old_buf, pos);
+      Traits::copy(new_buf + difference_type(pos + n), old_buf + difference_type(pos + n1), tail);
+      this->priv_construct_null(new_start + difference_type(new_size));
+      this->priv_set_long_buffer(was_short, new_start, new_size, new_storage);
+      return true;
+   }
+
+   //Like priv_copy, but [first, last) and the destination can overlap
+   template <class InputIterator, class OutIterator>
+   static void priv_copy_overlapping(InputIterator first, InputIterator last, OutIterator result)
+   {  priv_copy(first, last, result);  }
+
+   static inline void priv_copy_overlapping( const CharT* first, const CharT* last, CharT* result)
+   {  dtl::string_traits_move<Traits>(result, first, std::size_t(last - first));  }
+
+   static inline void priv_copy_overlapping( CharT* first, CharT* last, CharT* result)
+   {  dtl::string_traits_move<Traits>(result, first, std::size_t(last - first));  }
+
+   //Debug checks of the precondition "a range must not refer to characters of the
+   //string" (see "Arguments that refer to elements of the same container" in the
+   //documentation). Only ranges of raw pointers are checked.
+   template <class Iterator>
+   static bool priv_range_overlaps(Iterator, Iterator, const CharT*, const CharT*)
+   {  return false;  }
+
+   static bool priv_range_overlaps(const CharT *f, const CharT *l, const CharT *b, const CharT *e)
+   {
+      //Compare addresses as integers: the pointers can point to different objects
+      return reinterpret_cast<std::size_t>(f) < reinterpret_cast<std::size_t>(e)
+          && reinterpret_cast<std::size_t>(b) < reinterpret_cast<std::size_t>(l);
+   }
+
+   static bool priv_range_overlaps(CharT *f, CharT *l, const CharT *b, const CharT *e)
+   {  return priv_range_overlaps(const_cast<const CharT*>(f), const_cast<const CharT*>(l), b, e);  }
 
    template <class Integer>
    inline basic_string& priv_replace_dispatch(const_iterator first, const_iterator last,
@@ -3060,13 +3653,21 @@ class basic_string
 
 #ifndef BOOST_CONTAINER_NO_CXX17_CTAD
 
+//! <b>Deduction guide</b>: allows a `basic_string` to be constructed from the
+//! iterator range <code>[first, last)</code>, deducing the character type from the
+//! value type of `InputIterator` and using the default allocator.
 template <typename InputIterator>
 basic_string(InputIterator, InputIterator) ->
    basic_string<typename iterator_traits<InputIterator>::value_type>;
 
+//! <b>Deduction guide</b>: allows a `basic_string` to be constructed from the
+//! iterator range <code>[first, last)</code>, deducing the character type from the
+//! value type of `InputIterator` and taking the allocator type from the supplied allocator.
 template <typename InputIterator, typename Allocator>
 basic_string(InputIterator, InputIterator, Allocator const&) ->
-   basic_string<typename iterator_traits<InputIterator>::value_type, Allocator>;
+   basic_string< typename iterator_traits<InputIterator>::value_type
+               , std::char_traits<typename iterator_traits<InputIterator>::value_type>
+               , Allocator>;
 
 #endif
 
@@ -3090,14 +3691,18 @@ wstring;
 
 #else
 
+template <class CharT, class Traits, class Allocator, class Options>
+const typename basic_string<CharT, Traits, Allocator, Options>::size_type
+    basic_string<CharT, Traits, Allocator, Options>::npos;
+
 template<class S>
 struct is_string
 {
    BOOST_STATIC_CONSTEXPR bool value = false;
 };
 
-template<class C, class T, class A>
-struct is_string< basic_string<C, T, A> >
+template<class C, class T, class A, class O>
+struct is_string< basic_string<C, T, A, O> >
 {
    BOOST_STATIC_CONSTEXPR bool value = true;
 };
@@ -3109,12 +3714,12 @@ struct is_string< basic_string<C, T, A> >
 
 // Operator+
 
-template <class CharT, class Traits, class Allocator> inline
-   basic_string<CharT,Traits,Allocator>
-   operator+(const basic_string<CharT,Traits,Allocator>& x
-            ,const basic_string<CharT,Traits,Allocator>& y)
+template <class CharT, class Traits, class Allocator, class Options> inline
+   basic_string<CharT,Traits,Allocator,Options>
+   operator+(const basic_string<CharT,Traits,Allocator,Options>& x
+            ,const basic_string<CharT,Traits,Allocator,Options>& y)
 {
-   typedef basic_string<CharT,Traits,Allocator> str_t;
+   typedef basic_string<CharT,Traits,Allocator,Options> str_t;
    typedef typename str_t::reserve_t reserve_t;
    reserve_t reserve;
    str_t result(reserve, x.size() + y.size(), x.get_stored_allocator());
@@ -3123,60 +3728,61 @@ template <class CharT, class Traits, class Allocator> inline
    return result;
 }
 
-template <class CharT, class Traits, class Allocator> inline
-   basic_string<CharT, Traits, Allocator> operator+
-      ( BOOST_RV_REF_BEG basic_string<CharT, Traits, Allocator> BOOST_RV_REF_END x
-      , BOOST_RV_REF_BEG basic_string<CharT, Traits, Allocator> BOOST_RV_REF_END y)
+template <class CharT, class Traits, class Allocator, class Options> inline
+   basic_string<CharT, Traits, Allocator, Options> operator+
+      ( BOOST_RV_REF_BEG basic_string<CharT, Traits, Allocator, Options> BOOST_RV_REF_END x
+      , BOOST_RV_REF_BEG basic_string<CharT, Traits, Allocator, Options> BOOST_RV_REF_END y)
 {
    x += y;
    return boost::move(x);
 }
 
-template <class CharT, class Traits, class Allocator> inline
-   basic_string<CharT, Traits, Allocator> operator+
-      ( BOOST_RV_REF_BEG basic_string<CharT, Traits, Allocator> BOOST_RV_REF_END x
-      , const basic_string<CharT,Traits,Allocator>& y)
+template <class CharT, class Traits, class Allocator, class Options> inline
+   basic_string<CharT, Traits, Allocator, Options> operator+
+      ( BOOST_RV_REF_BEG basic_string<CharT, Traits, Allocator, Options> BOOST_RV_REF_END x
+      , const basic_string<CharT,Traits,Allocator,Options>& y)
 {
    x += y;
    return boost::move(x);
 }
 
-template <class CharT, class Traits, class Allocator> inline
-   basic_string<CharT, Traits, Allocator> operator+
-      (const basic_string<CharT,Traits,Allocator>& x
-      ,BOOST_RV_REF_BEG basic_string<CharT, Traits, Allocator> BOOST_RV_REF_END y)
+template <class CharT, class Traits, class Allocator, class Options> inline
+   basic_string<CharT, Traits, Allocator, Options> operator+
+      (const basic_string<CharT,Traits,Allocator,Options>& x
+      ,BOOST_RV_REF_BEG basic_string<CharT, Traits, Allocator, Options> BOOST_RV_REF_END y)
 {
    y.insert(y.begin(), x.begin(), x.end());
    return boost::move(y);
 }
 
-template <class CharT, class Traits, class Allocator> inline
-   basic_string<CharT, Traits, Allocator> operator+
-      (const CharT* s, basic_string<CharT, Traits, Allocator> y)
+template <class CharT, class Traits, class Allocator, class Options> inline
+   basic_string<CharT, Traits, Allocator, Options> operator+
+      (const CharT* s, basic_string<CharT, Traits, Allocator, Options> y)
 {
+   BOOST_ASSERT(s != 0);
    y.insert(y.begin(), s, s + Traits::length(s));
    return y;
 }
 
-template <class CharT, class Traits, class Allocator> inline
-   basic_string<CharT,Traits,Allocator> operator+
-      (basic_string<CharT,Traits,Allocator> x, const CharT* s)
+template <class CharT, class Traits, class Allocator, class Options> inline
+   basic_string<CharT,Traits,Allocator,Options> operator+
+      (basic_string<CharT,Traits,Allocator,Options> x, const CharT* s)
 {
-   x += s;
+   x += s;  //operator+= checks s != 0
    return x;
 }
 
-template <class CharT, class Traits, class Allocator> inline
-   basic_string<CharT,Traits,Allocator> operator+
-      (CharT c, basic_string<CharT,Traits,Allocator> y)
+template <class CharT, class Traits, class Allocator, class Options> inline
+   basic_string<CharT,Traits,Allocator,Options> operator+
+      (CharT c, basic_string<CharT,Traits,Allocator,Options> y)
 {
    y.insert(y.begin(), c);
    return y;
 }
 
-template <class CharT, class Traits, class Allocator> inline
-   basic_string<CharT,Traits,Allocator> operator+
-      (basic_string<CharT,Traits,Allocator> x, const CharT c)
+template <class CharT, class Traits, class Allocator, class Options> inline
+   basic_string<CharT,Traits,Allocator,Options> operator+
+      (basic_string<CharT,Traits,Allocator,Options> x, const CharT c)
 {
    x += c;
    return x;
@@ -3184,226 +3790,227 @@ template <class CharT, class Traits, class Allocator> inline
 
 // Operator== and operator!=
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator==(const basic_string<CharT,Traits,Allocator>& x, const basic_string<CharT,Traits,Allocator>& y)
+operator==(const basic_string<CharT,Traits,Allocator,Options>& x, const basic_string<CharT,Traits,Allocator,Options>& y)
 {
    return x.size() == y.size() &&
           Traits::compare(x.data(), y.data(), x.size()) == 0;
 }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator==(const CharT* s, const basic_string<CharT,Traits,Allocator>& y)
+operator==(const CharT* s, const basic_string<CharT,Traits,Allocator,Options>& y)
 {
-   typename basic_string<CharT,Traits,Allocator>::size_type n = Traits::length(s);
+   BOOST_ASSERT(s != 0);
+   typename basic_string<CharT,Traits,Allocator,Options>::size_type n = Traits::length(s);
    return n == y.size() && Traits::compare(s, y.data(), n) == 0;
 }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator==(const basic_string<CharT,Traits,Allocator>& x, const CharT* s)
+operator==(const basic_string<CharT,Traits,Allocator,Options>& x, const CharT* s)
 {
-   typename basic_string<CharT,Traits,Allocator>::size_type n = Traits::length(s);
+   BOOST_ASSERT(s != 0);
+   typename basic_string<CharT,Traits,Allocator,Options>::size_type n = Traits::length(s);
    return x.size() == n && Traits::compare(x.data(), s, n) == 0;
 }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline 
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-      operator==( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator>& y)
+      operator==( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator,Options>& y)
 {
    return x.size() == y.size() &&
-          Traits::compare(x.data(), y.data(), x.size()) == 0;
+          dtl::string_traits_compare<Traits>(x.data(), y.data(), x.size()) == 0;
 }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-      operator==( const basic_string<CharT,Traits,Allocator>& x, BasicStringView<CharT,Traits> y)
+      operator==( const basic_string<CharT,Traits,Allocator,Options>& x, BasicStringView<CharT,Traits> y)
 {
    return x.size() == y.size() &&
-          Traits::compare(x.data(), y.data(), x.size()) == 0;
+          dtl::string_traits_compare<Traits>(x.data(), y.data(), x.size()) == 0;
 }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator!=(const basic_string<CharT,Traits,Allocator>& x, const basic_string<CharT,Traits,Allocator>& y)
+operator!=(const basic_string<CharT,Traits,Allocator,Options>& x, const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return !(x == y);  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator!=(const CharT* s, const basic_string<CharT,Traits,Allocator>& y)
-   {  return !(s == y); }
+operator!=(const CharT* s, const basic_string<CharT,Traits,Allocator,Options>& y)
+{
+   return !(s == y);
+}
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator!=(const basic_string<CharT,Traits,Allocator>& x, const CharT* s)
-   {  return !(x == s);   }
+operator!=(const basic_string<CharT,Traits,Allocator,Options>& x, const CharT* s)
+{
+   return !(x == s);
+}
 
-
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator!=( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator>& y)
+operator!=( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return !(x == y);  }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator!=( const basic_string<CharT,Traits,Allocator>& x, BasicStringView<CharT,Traits> y)
+operator!=( const basic_string<CharT,Traits,Allocator,Options>& x, BasicStringView<CharT,Traits> y)
    {  return !(x == y);  }
 
 // Operator< (and also >, <=, and >=).
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator<(const basic_string<CharT,Traits,Allocator>& x, const basic_string<CharT,Traits,Allocator>& y)
+operator<(const basic_string<CharT,Traits,Allocator,Options>& x, const basic_string<CharT,Traits,Allocator,Options>& y)
 {
    return x.compare(y) < 0;
 }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator<(const CharT* s, const basic_string<CharT,Traits,Allocator>& y)
+operator<(const CharT* s, const basic_string<CharT,Traits,Allocator,Options>& y)
 {
    return y.compare(s) > 0;
 }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator<(const basic_string<CharT,Traits,Allocator>& x, const CharT* s)
+operator<(const basic_string<CharT,Traits,Allocator,Options>& x, const CharT* s)
 {
    return x.compare(s) < 0;
 }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator<( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator>& y)
+operator<( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return y.compare(x) > 0;  }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator<(  const basic_string<CharT,Traits,Allocator>& x, BasicStringView<CharT,Traits> y)
+operator<(  const basic_string<CharT,Traits,Allocator,Options>& x, BasicStringView<CharT,Traits> y)
    {  return x.compare(y) < 0;  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator>(const basic_string<CharT,Traits,Allocator>& x, const basic_string<CharT,Traits,Allocator>& y) {
-   return y < x;
-}
+operator>(const basic_string<CharT,Traits,Allocator,Options>& x, const basic_string<CharT,Traits,Allocator,Options>& y)
+{  return y < x;  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator>(const CharT* s, const basic_string<CharT,Traits,Allocator>& y) {
-   return y < s;
-}
+operator>(const CharT* s, const basic_string<CharT,Traits,Allocator,Options>& y)
+{  return y < s;  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator>(const basic_string<CharT,Traits,Allocator>& x, const CharT* s)
-{
-   return s < x;
-}
+operator>(const basic_string<CharT,Traits,Allocator,Options>& x, const CharT* s)
+{  return s < x;  }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator>( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator>& y)
+operator>( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return y < x;  }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator>( const basic_string<CharT,Traits,Allocator>& x, BasicStringView<CharT,Traits> y)
+operator>( const basic_string<CharT,Traits,Allocator,Options>& x, BasicStringView<CharT,Traits> y)
    {  return y < x;  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator<=(const basic_string<CharT,Traits,Allocator>& x, const basic_string<CharT,Traits,Allocator>& y)
+operator<=(const basic_string<CharT,Traits,Allocator,Options>& x, const basic_string<CharT,Traits,Allocator,Options>& y)
 {
   return !(y < x);
 }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator<=(const CharT* s, const basic_string<CharT,Traits,Allocator>& y)
+operator<=(const CharT* s, const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return !(y < s);  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator<=(const basic_string<CharT,Traits,Allocator>& x, const CharT* s)
+operator<=(const basic_string<CharT,Traits,Allocator,Options>& x, const CharT* s)
    {  return !(s < x);  }
 
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator<=( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator>& y)
+operator<=( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return !(y < x);  }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator<=( const basic_string<CharT,Traits,Allocator>& x, BasicStringView<CharT,Traits> y)
+operator<=( const basic_string<CharT,Traits,Allocator,Options>& x, BasicStringView<CharT,Traits> y)
    {  return !(y < x);  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator>=(const basic_string<CharT,Traits,Allocator>& x,
-           const basic_string<CharT,Traits,Allocator>& y)
+operator>=(const basic_string<CharT,Traits,Allocator,Options>& x,
+           const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return !(x < y);  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator>=(const CharT* s, const basic_string<CharT,Traits,Allocator>& y)
+operator>=(const CharT* s, const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return !(s < y);  }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline bool
-operator>=(const basic_string<CharT,Traits,Allocator>& x, const CharT* s)
+operator>=(const basic_string<CharT,Traits,Allocator,Options>& x, const CharT* s)
    {  return !(x < s);  }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator>=( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator>& y)
+operator>=( BasicStringView<CharT,Traits> x, const basic_string<CharT,Traits,Allocator,Options>& y)
    {  return !(x < y);  }
 
-template <class CharT, class Traits, class Allocator, template <class, class> class BasicStringView>
+template <class CharT, class Traits, class Allocator, class Options, template <class, class> class BasicStringView>
 inline
    BOOST_CONTAINER_DOC1ST( bool, 
                            typename dtl::disable_if
                               <is_string< BasicStringView<CharT BOOST_MOVE_I Traits> > BOOST_MOVE_I bool >::type)
-operator>=( const basic_string<CharT,Traits,Allocator>& x, BasicStringView<CharT,Traits> y)
+operator>=( const basic_string<CharT,Traits,Allocator,Options>& x, BasicStringView<CharT,Traits> y)
    {  return !(x < y);  }
 
 // Swap.
-template <class CharT, class Traits, class Allocator>
-inline void swap(basic_string<CharT,Traits,Allocator>& x, basic_string<CharT,Traits,Allocator>& y)
+template <class CharT, class Traits, class Allocator, class Options>
+inline void swap(basic_string<CharT,Traits,Allocator,Options>& x, basic_string<CharT,Traits,Allocator,Options>& y)
     BOOST_NOEXCEPT_IF(BOOST_NOEXCEPT(x.swap(y)))
 {  x.swap(y);  }
 
@@ -3426,22 +4033,36 @@ string_fill(std::basic_ostream<CharT, Traits>& os,
    return ok;
 }
 
+//Sets badbit after an exception in an input function. setstate() sets the state
+//before it throws ios_base::failure, so that exception is ignored: the caller
+//rethrows the original exception if badbit is in exceptions()
+template <class CharT, class Traits>
+inline void string_set_badbit(std::basic_istream<CharT, Traits>& is)
+{
+   BOOST_CONTAINER_TRY{
+      is.setstate(std::ios_base::badbit);
+   }
+   BOOST_CONTAINER_CATCH(...){
+   }
+   BOOST_CONTAINER_CATCH_END
+}
+
 }  //namespace dtl {
 #endif   //#ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 std::basic_ostream<CharT, Traits>&
-operator<<(std::basic_ostream<CharT, Traits>& os, const basic_string<CharT,Traits,Allocator>& s)
+operator<<(std::basic_ostream<CharT, Traits>& os, const basic_string<CharT,Traits,Allocator,Options>& s)
 {
    typename std::basic_ostream<CharT, Traits>::sentry sentry(os);
    bool ok = false;
 
    if (sentry) {
       ok = true;
-      typename basic_string<CharT,Traits,Allocator>::size_type n = s.size();
-      typename basic_string<CharT,Traits,Allocator>::size_type pad_len = 0;
+      typename basic_string<CharT,Traits,Allocator,Options>::size_type n = s.size();
+      typename basic_string<CharT,Traits,Allocator,Options>::size_type pad_len = 0;
       const bool left = (os.flags() & std::ios::left) != 0;
-      const std::size_t w = os.width(0);
+      const std::size_t w = static_cast<std::size_t>(os.width(0));
       std::basic_streambuf<CharT, Traits>* buf = os.rdbuf();
 
       if (w != 0 && n < w)
@@ -3464,9 +4085,9 @@ operator<<(std::basic_ostream<CharT, Traits>& os, const basic_string<CharT,Trait
 }
 
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 std::basic_istream<CharT, Traits>&
-operator>>(std::basic_istream<CharT, Traits>& is, basic_string<CharT,Traits,Allocator>& s)
+operator>>(std::basic_istream<CharT, Traits>& is, basic_string<CharT,Traits,Allocator,Options>& s)
 {
    typename std::basic_istream<CharT, Traits>::sentry sentry(is);
 
@@ -3475,31 +4096,37 @@ operator>>(std::basic_istream<CharT, Traits>& is, basic_string<CharT,Traits,Allo
       const std::ctype<CharT>& ctype = std::use_facet<std::ctype<CharT> >(is.getloc());
 
       s.clear();
-      std::size_t n = is.width(0);
+      //The width only limits the characters to read: reserving it can allocate
+      //much more memory than the word needs
+      std::size_t n = static_cast<std::size_t>(is.width(0));
       if (n == 0)
          n = static_cast<std::size_t>(-1);
-      else
-         s.reserve(n);
 
-      while (n-- > 0) {
-         typename Traits::int_type c1 = buf->sbumpc();
+      BOOST_CONTAINER_TRY{
+         while (n-- > 0) {
+            //The whitespace that ends the word is not extracted
+            const typename Traits::int_type c1 = buf->sgetc();
 
-         if (Traits::eq_int_type(c1, Traits::eof())) {
-            is.setstate(std::ios_base::eofbit);
-            break;
-         }
-         else {
-            CharT c = Traits::to_char_type(c1);
-
-            if (ctype.is(std::ctype<CharT>::space, c)) {
-               if (Traits::eq_int_type(buf->sputbackc(c), Traits::eof()))
-                  is.setstate(std::ios_base::failbit);
+            if (Traits::eq_int_type(c1, Traits::eof())) {
+               is.setstate(std::ios_base::eofbit);
                break;
             }
-            else
-               s.push_back(c);
+            const CharT c = Traits::to_char_type(c1);
+            if (ctype.is(std::ctype<CharT>::space, c))
+               break;
+            s.push_back(c);
+            buf->sbumpc();
          }
       }
+      BOOST_CONTAINER_CATCH(...){
+         //An exception (e.g. bad_alloc) sets badbit and is rethrown only if
+         //badbit is in exceptions()
+         dtl::string_set_badbit(is);
+         if (is.exceptions() & std::ios_base::badbit) {
+            BOOST_CONTAINER_RETHROW
+         }
+      }
+      BOOST_CONTAINER_CATCH_END
 
       // If we have read no characters, then set failbit.
       if (s.size() == 0)
@@ -3511,31 +4138,42 @@ operator>>(std::basic_istream<CharT, Traits>& is, basic_string<CharT,Traits,Allo
    return is;
 }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 std::basic_istream<CharT, Traits>&
-getline(std::istream& is, basic_string<CharT,Traits,Allocator>& s,CharT delim)
+getline(std::basic_istream<CharT, Traits>& is, basic_string<CharT,Traits,Allocator,Options>& s,CharT delim)
 {
-   typename basic_string<CharT,Traits,Allocator>::size_type nread = 0;
+   typename basic_string<CharT,Traits,Allocator,Options>::size_type nread = 0;
    typename std::basic_istream<CharT, Traits>::sentry sentry(is, true);
    if (sentry) {
       std::basic_streambuf<CharT, Traits>* buf = is.rdbuf();
       s.clear();
 
-      while (nread < s.max_size()) {
-         int c1 = buf->sbumpc();
-         if (Traits::eq_int_type(c1, Traits::eof())) {
-            is.setstate(std::ios_base::eofbit);
-            break;
-         }
-         else {
-            ++nread;
-            CharT c = Traits::to_char_type(c1);
-            if (!Traits::eq(c, delim))
-               s.push_back(c);
-            else
-               break;              // Character is extracted but not appended.
+      BOOST_CONTAINER_TRY{
+         while (nread < s.max_size()) {
+            const typename Traits::int_type c1 = buf->sbumpc();
+            if (Traits::eq_int_type(c1, Traits::eof())) {
+               is.setstate(std::ios_base::eofbit);
+               break;
+            }
+            else {
+               ++nread;
+               CharT c = Traits::to_char_type(c1);
+               if (!Traits::eq(c, delim))
+                  s.push_back(c);
+               else
+                  break;              // Character is extracted but not appended.
+            }
          }
       }
+      BOOST_CONTAINER_CATCH(...){
+         //An exception (e.g. bad_alloc) sets badbit and is rethrown only if
+         //badbit is in exceptions()
+         dtl::string_set_badbit(is);
+         if (is.exceptions() & std::ios_base::badbit) {
+            BOOST_CONTAINER_RETHROW
+         }
+      }
+      BOOST_CONTAINER_CATCH_END
    }
    if (nread == 0 || nread >= s.max_size())
       is.setstate(std::ios_base::failbit);
@@ -3543,20 +4181,20 @@ getline(std::istream& is, basic_string<CharT,Traits,Allocator>& s,CharT delim)
    return is;
 }
 
-template <class CharT, class Traits, class Allocator>
+template <class CharT, class Traits, class Allocator, class Options>
 inline std::basic_istream<CharT, Traits>&
-getline(std::basic_istream<CharT, Traits>& is, basic_string<CharT,Traits,Allocator>& s)
+getline(std::basic_istream<CharT, Traits>& is, basic_string<CharT,Traits,Allocator,Options>& s)
 {
-   return getline(is, s, '\n');
+   return getline(is, s, is.widen('\n'));
 }
 
 //! <b>Effects</b>: Erases all elements that compare equal to v from the container c.
 //!
 //! <b>Complexity</b>: Linear.
-template <class T, class Tr, class A, class U>
-inline typename basic_string<T, Tr, A>::size_type erase(basic_string<T, Tr, A>& c, const U& v)
+template <class T, class Tr, class A, class O, class U>
+inline typename basic_string<T, Tr, A, O>::size_type erase(basic_string<T, Tr, A, O>& c, const U& v)
 {
-   typename basic_string<T, Tr, A>::size_type old_size = c.size();
+   typename basic_string<T, Tr, A, O>::size_type old_size = c.size();
    c.erase(boost::container::remove(c.begin(), c.end(), v), c.end());
    return old_size - c.size();
 }
@@ -3564,18 +4202,19 @@ inline typename basic_string<T, Tr, A>::size_type erase(basic_string<T, Tr, A>& 
 //! <b>Effects</b>: Erases all elements that satisfy the predicate pred from the container c.
 //!
 //! <b>Complexity</b>: Linear.
-template <class T, class Tr, class A, class Pred>
-inline typename basic_string<T, Tr, A>::size_type erase_if(basic_string<T, Tr, A>& c, Pred pred)
+template <class T, class Tr, class A, class O, class Pred>
+inline typename basic_string<T, Tr, A, O>::size_type erase_if(basic_string<T, Tr, A, O>& c, Pred pred)
 {
-   typename basic_string<T, Tr, A>::size_type old_size = c.size();
+   typename basic_string<T, Tr, A, O>::size_type old_size = c.size();
    c.erase(boost::container::remove_if(c.begin(), c.end(), pred), c.end());
    return old_size - c.size();
 }
 
 }}
 
-//GCC 12 has a regression for array-bounds warnings
-#if defined(BOOST_GCC) && (BOOST_GCC >= 120000) && (BOOST_GCC < 130000)
+//GCC before 13 gives false array-bounds warnings (e.g. GCC 8 32-bit, GCC 12): it does not see that
+//reserve() moved the string to dynamic memory before a copy longer than the short buffer
+#if defined(BOOST_GCC) && (BOOST_GCC >= 40600) && (BOOST_GCC < 130000)
 #pragma GCC diagnostic pop
 #endif
 
@@ -3584,19 +4223,20 @@ inline typename basic_string<T, Tr, A>::size_type erase_if(basic_string<T, Tr, A
 
 namespace boost {
 
-//!has_trivial_destructor_after_move<> == true_type
-//!specialization for optimizations
-template <class C, class T, class Allocator>
-struct has_trivial_destructor_after_move<boost::container::basic_string<C, T, Allocator> >
+//!has_trivial_destructor_after_move<> specialization.
+template <class C, class T, class Allocator, class Options>
+struct has_trivial_destructor_after_move<boost::container::basic_string<C, T, Allocator, Options> >
 {
-   typedef typename boost::container::basic_string<C, T, Allocator>::allocator_type allocator_type;
-   typedef typename ::boost::container::allocator_traits<allocator_type>::pointer pointer;
+   typedef typename boost::container::basic_string<C, T, Allocator, Options>::allocator_type allocator_type;
+   typedef boost::container::allocator_traits<allocator_type> allocator_traits_type;
+   typedef typename allocator_traits_type::pointer pointer;
    BOOST_STATIC_CONSTEXPR bool value =
+      allocator_traits_type::is_always_equal::value &&
       ::boost::has_trivial_destructor_after_move<allocator_type>::value &&
       ::boost::has_trivial_destructor_after_move<pointer>::value;
 };
 
-}
+}  //namespace boost {
 
 #endif   //#ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
 

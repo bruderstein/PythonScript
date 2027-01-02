@@ -20,6 +20,7 @@
 #include <boost/container/container_fwd.hpp>
 
 #include <boost/container/pmr/memory_resource.hpp>
+#include <boost/container/throw_exception.hpp>
 #include <boost/container/allocator_traits.hpp>
 #include <boost/intrusive/detail/ebo_functor_holder.hpp>
 #include <boost/move/utility_core.hpp>
@@ -30,6 +31,8 @@
 
 namespace boost {
 namespace container {
+
+#ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
 
 namespace pmr_dtl {
 
@@ -52,6 +55,8 @@ struct max_allocator_alignment< std::allocator<T> >
 };
 
 }  //namespace pmr_dtl
+
+#endif   //BOOST_CONTAINER_DOXYGEN_INVOKED
 
 namespace pmr {
 
@@ -93,6 +98,14 @@ class resource_adaptor_imp
 
    public:
    typedef Allocator allocator_type;
+
+   #ifndef BOOST_CONTAINER_DOXYGEN_INVOKED
+   //An empty Allocator is a base class, and its allocate and deallocate
+   //members would make the calls through resource_adaptor_imp ambiguous
+   using memory_resource::allocate;
+   using memory_resource::deallocate;
+   using memory_resource::is_equal;
+   #endif
 
    //! <b>Effects</b>: Default constructs
    //!   m_alloc.
@@ -177,11 +190,15 @@ class resource_adaptor_imp
    void * priv_aligned_alloc(std::size_t bytes, std::size_t alignment)
    {
       //Allocate space for requested bytes, plus alignment, plus bookeeping data
-      void *const p = this->ebo_alloc_t::get().allocate(bytes + priv_extra_bytes_for_overalignment(alignment));
+      const std::size_t extra = priv_extra_bytes_for_overalignment(alignment);
+      if (BOOST_UNLIKELY(bytes > std::size_t(-1) - extra))
+         throw_bad_alloc();
+      void *const p = this->ebo_alloc_t::get().allocate(bytes + extra);
 
       if (0 != p) {
          //Obtain the aligned address after the bookeeping data
-         void *const aligned_ptr = (void*)(((std::size_t)p + priv_extra_bytes_for_overalignment(alignment)) & ~(alignment - 1));
+         void *const aligned_ptr = (void*)(((std::size_t)p +
+            sizeof(void*) + (alignment - 1u)) & ~(alignment - 1u));
 
          //Store bookeeping data. Use memcpy as the underlying memory might be unaligned for
          //a pointer (e.g. 2 byte alignment in 32 bit, 4 byte alignment in 64 bit)
@@ -205,9 +222,13 @@ class resource_adaptor_imp
       return reinterpret_cast<void*>(reinterpret_cast<std::size_t>(aligned_ptr) - sizeof(void*));
    }
 
+   //Only called when alignment > priv_guaranteed_allocator_alignment(). The allocator returns
+   //addresses that are a multiple of that guaranteed alignment (G), so the bookkeeping pointer
+   //uses at most sizeof(void*) rounded up to G and the realignment padding at most "alignment - G".
    BOOST_CONTAINER_FORCEINLINE static std::size_t priv_extra_bytes_for_overalignment(std::size_t alignment)
    {
-      return alignment - 1 + sizeof(void*);
+      const std::size_t g = priv_guaranteed_allocator_alignment();
+      return ((sizeof(void*) + (g - 1u)) & ~(g - 1u)) + (alignment - g);
    }
 
    BOOST_CONTAINER_FORCEINLINE static std::size_t priv_guaranteed_allocator_alignment()

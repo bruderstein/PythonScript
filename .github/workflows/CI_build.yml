@@ -5,7 +5,7 @@ on: [push, pull_request]
 jobs:
   build:
 
-    runs-on: windows-2022
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
@@ -48,5 +48,5 @@ jobs:
            $env:PYTHONBUILDDIR_X64='${{ github.workspace }}\packages\python.3.14.11\tools'
            $env:PYTHONBUILDDIR='${{ github.workspace }}\packages\pythonx86.3.14.11\tools'
            Rename-Item -Path ".\buildPaths.bat.orig" -NewName "buildPaths.bat"
-           dotnet tool install --global wix --version 7.0.0
+           dotnet tool install --global wix --version 7.0.1
            .\buildAll.bat ${{ matrix.build_platform }}

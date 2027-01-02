@@ -19,6 +19,15 @@
 #  pragma once
 #endif
 
+//nvc++/pgc++ and other EDG-based front ends predefine __GNUC__ and are
+//therefore reported as GCC by Boost.Config (BOOST_GCC ends up holding the
+//version of the host GCC whose headers they use). They do not implement
+//GCC's optimization pragmas though, and emit a diagnostic for every one they
+//parse. Guard "#pragma GCC ..." with this macro rather than with BOOST_GCC.
+#if defined(BOOST_GCC) && !defined(__EDG__)
+   #define BOOST_CONTAINER_GCC_PRAGMAS
+#endif
+
 #if    !defined(BOOST_NO_CXX11_RVALUE_REFERENCES) && !defined(BOOST_NO_CXX11_VARIADIC_TEMPLATES)\
     && !defined(BOOST_INTERPROCESS_DISABLE_VARIADIC_TMPL)
    #define BOOST_CONTAINER_PERFECT_FORWARDING
@@ -74,23 +83,15 @@
 #define BOOST_CONTAINER_DOCONLY(T)
 
 /*
-   we need to import/export our code only if the user has specifically
-   asked for it by defining either BOOST_ALL_DYN_LINK if they want all boost
-   libraries to be dynamically linked, or BOOST_CONTAINER_DYN_LINK
-   if they want just this one to be dynamically liked:
+   Until Boost 1.93 this library needed separate compilation, and this macro
+   marked the symbols that the built library exported or imported. Everything
+   is inline now, so it expands to nothing; it is retained, along with
+   BOOST_CONTAINER_DYN_LINK, BOOST_CONTAINER_STATIC_LINK,
+   BOOST_CONTAINER_SOURCE and BOOST_CONTAINER_NO_LIB, only so that code and
+   build systems written against that era keep compiling. Defining any of them
+   now has no effect.
 */
-#if defined(BOOST_ALL_DYN_LINK) || defined(BOOST_CONTAINER_DYN_LINK)
-
-   /* export if this is our own source, otherwise import: */
-   #ifdef BOOST_CONTAINER_SOURCE
-   #  define BOOST_CONTAINER_DECL BOOST_SYMBOL_EXPORT
-   #else
-   #  define BOOST_CONTAINER_DECL BOOST_SYMBOL_IMPORT
-   
-   #endif  /* BOOST_CONTAINER_SOURCE */
-#else
-   #define BOOST_CONTAINER_DECL
-#endif  /* DYN_LINK */
+#define BOOST_CONTAINER_DECL
 
 //#define BOOST_CONTAINER_DISABLE_FORCEINLINE
 
@@ -101,11 +102,8 @@
 #elif defined(BOOST_MSVC) && (_MSC_VER <= 1900 || defined(_DEBUG))
    //"__forceinline" and MSVC seems to have some bugs in old versions and in debug mode
    #define BOOST_CONTAINER_FORCEINLINE inline
-#elif defined(BOOST_CLANG) || (defined(BOOST_GCC) && ((__GNUC__ <= 5) || defined(__MINGW32__)))
+#elif defined(BOOST_GCC) && (__GNUC__ <= 5)
    //Older GCCs and MinGw have problems with forceinline
-   //Clang can have code bloat issues with forceinline, see
-   //https://lists.boost.org/boost-users/2023/04/91445.php and
-   //https://github.com/llvm/llvm-project/issues/62202
    #define BOOST_CONTAINER_FORCEINLINE inline
 #else
    #define BOOST_CONTAINER_FORCEINLINE BOOST_FORCEINLINE
@@ -126,9 +124,20 @@
 #define BOOST_CONTAINER_HAS_FEATURE(feature) __has_feature(feature)
 #endif
 
+
 //Detect address sanitizer
 #if defined(__SANITIZE_ADDRESS__) || BOOST_CONTAINER_HAS_FEATURE(address_sanitizer)
 #define BOOST_CONTAINER_ASAN
+#endif
+
+//Detect thread sanitizer
+#if defined(__SANITIZE_THREAD__) || BOOST_CONTAINER_HAS_FEATURE(thread_sanitizer)
+#define BOOST_CONTAINER_TSAN
+#endif
+
+//Detect undefined behavior sanitizer
+#if BOOST_CONTAINER_HAS_FEATURE(undefined_behavior_sanitizer)
+#define BOOST_CONTAINER_UBSAN
 #endif
 
 
@@ -136,15 +145,21 @@
    #define BOOST_CONTAINER_NO_CXX17_CTAD
 #endif
 
+//Special member functions selected by a requires clause, where a defaulted
+//one stays trivial (this __cpp_concepts value reports it)
+#if defined(__cpp_concepts) && (__cpp_concepts >= 202002L)
+   #define BOOST_CONTAINER_HAS_CONDITIONALLY_TRIVIAL_SPECIAL_MEMBERS
+#endif
+
 #if defined(BOOST_CONTAINER_DISABLE_ATTRIBUTE_NODISCARD)
-   #define BOOST_CONTAINER_ATTRIBUTE_NODISCARD
+   #define BOOST_CONTAINER_NODISCARD
 #else
    #if   defined(BOOST_GCC) && ((BOOST_GCC < 100000) || (__cplusplus < 201703L))
       //Avoid using it in C++ < 17 and GCC < 10 because it warns in SFINAE contexts
       //(see https://gcc.gnu.org/bugzilla/show_bug.cgi?id=89070)
-      #define BOOST_CONTAINER_ATTRIBUTE_NODISCARD
+      #define BOOST_CONTAINER_NODISCARD
    #else
-      #define BOOST_CONTAINER_ATTRIBUTE_NODISCARD BOOST_ATTRIBUTE_NODISCARD
+      #define BOOST_CONTAINER_NODISCARD BOOST_ATTRIBUTE_NODISCARD
    #endif
 #endif
 
@@ -240,6 +255,147 @@ namespace boost {
 #define BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED
 #elif defined(__clang__)
 #define BOOST_CONTAINER_GCC_COMPATIBLE_HAS_DIAGNOSTIC_IGNORED
+#endif
+
+#if defined(__cpp_concepts) && (__cpp_concepts >= 202002L)
+#  define BOOST_CONTAINER_CONCEPTS_BASED_OVERLOADING
+#endif
+
+#ifdef _MSC_VER
+    #define BOOST_CONTAINER_NOVTABLE __declspec(novtable)
+#else
+    #define BOOST_CONTAINER_NOVTABLE
+#endif
+
+//With address and undefined behavior sanitizers, Clang 21 and later can not
+//unroll some loops and warn ("loop not unrolled", -Wpass-failed). Unrolling is
+//not useful in a sanitized build, so no unroll pragma is used with AddressSanitizer
+//(Clang, GCC and MSVC).
+#if defined(BOOST_CONTAINER_ASAN) || defined(BOOST_CONTAINER_TSAN) || defined(BOOST_CONTAINER_UBSAN)
+
+  #define BOOST_CONTAINER_UNROLL(n)
+  #define BOOST_CONTAINER_AUTO_UNROLL
+
+#elif defined(BOOST_CLANG) && defined(BOOST_CLANG_VERSION) && (BOOST_CLANG_VERSION >= 30600)
+
+  #define BOOST_CONTAINER_UNROLL_PRAGMA(x) _Pragma(#x)
+  #define BOOST_CONTAINER_UNROLL(n) BOOST_CONTAINER_UNROLL_PRAGMA(unroll n)
+  // Enable unrolling but let the compiler's cost model choose the factor.
+  #define BOOST_CONTAINER_AUTO_UNROLL BOOST_CONTAINER_UNROLL_PRAGMA(clang loop unroll(enable))
+
+#elif defined(BOOST_CONTAINER_GCC_PRAGMAS) && defined(BOOST_GCC_VERSION) && (BOOST_GCC_VERSION >= 150000)
+  // GCC < 15 emits an unsuppressible "ignoring loop annotation" warning
+  // when the optimizer decides it cannot unroll a loop (complex iterators,
+  // unknown trip count, etc.). This was fixed in GCC 15.
+  #define BOOST_CONTAINER_UNROLL_PRAGMA(x) _Pragma(#x)
+  #define BOOST_CONTAINER_UNROLL(n) BOOST_CONTAINER_UNROLL_PRAGMA(GCC unroll n)
+  // GCC has no count-less "compiler chooses" unroll pragma, so use a fixed factor.
+  #define BOOST_CONTAINER_AUTO_UNROLL BOOST_CONTAINER_UNROLL_PRAGMA(GCC unroll 8)
+
+#elif defined(_MSC_VER) && _MSC_VER >= 1920
+  #define BOOST_CONTAINER_UNROLL(n)   __pragma(warning(suppress: 4081)) __pragma(loop(unroll))
+  #define BOOST_CONTAINER_AUTO_UNROLL __pragma(warning(suppress: 4081)) __pragma(loop(unroll))
+
+#else
+  #define BOOST_CONTAINER_UNROLL(n)
+  #define BOOST_CONTAINER_AUTO_UNROLL
+#endif
+
+#ifdef __has_builtin
+#define BOOST_CONTAINER_HAS_BUILTIN(x) __has_builtin(x)
+#else
+#define BOOST_CONTAINER_HAS_BUILTIN(x) 0
+#endif
+
+#if !defined(NDEBUG)
+#define BOOST_CONTAINER_ASSUME(cond) 
+#elif BOOST_CONTAINER_HAS_BUILTIN(__builtin_assume)
+#define BOOST_CONTAINER_ASSUME(cond) __builtin_assume(cond)
+#elif defined(__GNUC__) || \
+      BOOST_CONTAINER_HAS_BUILTIN(__builtin_unreachable)
+#define BOOST_CONTAINER_ASSUME(cond) \
+  do{                                    \
+    if(!(cond)) __builtin_unreachable(); \
+  } while(0)
+#elif defined(_MSC_VER)
+#define BOOST_CONTAINER_ASSUME(cond) __assume(cond)
+#else
+#define BOOST_CONTAINER_ASSUME(cond) \
+  do{                                    \
+    static_cast<void>(false && (cond));  \
+  } while(0)
+#endif
+
+//Marks a pointer-returning function as never returning null, so callers can
+//elide the implicit null check (e.g. the one a new-expression performs on the
+//result of a custom placement operator new). No-op on compilers lacking the
+//attribute (e.g. MSVC, where BOOST_CONTAINER_ASSUME is used instead).
+#if defined(__has_attribute)
+#  if __has_attribute(returns_nonnull)
+#     define BOOST_CONTAINER_RETURNS_NONNULL __attribute__((returns_nonnull))
+#  endif
+#endif
+#ifndef BOOST_CONTAINER_RETURNS_NONNULL
+#  define BOOST_CONTAINER_RETURNS_NONNULL
+#endif
+
+//Declares a defaulted default constructor, so that the class stays trivially default
+//constructible. Clang before 3.9 (Apple Clang before 8) rejects "const T t;" if the
+//default constructor of T is not user-provided, so these compilers use BODY.
+//BODY is not passed to another macro, so it can hold BOOST_MOVE_I.
+#if defined(BOOST_NO_CXX11_DEFAULTED_FUNCTIONS) ||\
+    (defined(__clang__) && defined(__apple_build_version__) && (__clang_major__ < 8)) ||\
+    (defined(__clang__) && !defined(__apple_build_version__) &&\
+      ((__clang_major__ < 3) || ((__clang_major__ == 3) && (__clang_minor__ < 9))))
+#  define BOOST_CONTAINER_DEFAULTED_DEFAULT_CTOR(FUN, BODY) FUN BODY
+#else
+#  define BOOST_CONTAINER_DEFAULTED_DEFAULT_CTOR(FUN, BODY) FUN = default;
+#endif
+
+//Marks the listed (1-based) pointer parameters as never null, allowing the
+//compiler to assume so at call sites and warn if a null literal is passed.
+//No-op on compilers lacking the attribute (e.g. MSVC).
+//
+//C++03 does not have variadic macros (the compilers that offer the attribute
+//all support them as an extension, but -pedantic triggers the warning).
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wvariadic-macros"
+#endif
+#if defined(__has_attribute)
+#  if __has_attribute(nonnull)
+#     define BOOST_CONTAINER_NONNULL(...) __attribute__((nonnull(__VA_ARGS__)))
+#  endif
+#endif
+#ifndef BOOST_CONTAINER_NONNULL
+#  define BOOST_CONTAINER_NONNULL(...)
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic pop
+#endif
+
+//Software prefetch hint for a raw pointer 'p' (no fancy-pointer support).
+//Implemented as a macro rather than a function because of
+//https://gcc.gnu.org/bugzilla/show_bug.cgi?id=109985
+#if defined(__GNUC__) || defined(__clang__)
+#  define BOOST_CONTAINER_PREFETCH(p) \
+      __builtin_prefetch(static_cast<const char*>(static_cast<const void*>(p)))
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64)) && !defined(_M_ARM64EC)
+//_mm_prefetch / _MM_HINT_T0 live in the lightweight SSE header <xmmintrin.h>
+//(shipped with MSVC since VC++ 7.0 / Visual Studio .NET 2002), so there is no
+//need to pull in the heavy <intrin.h> umbrella.
+//ARM64EC is excluded here on purpose: it defines _M_X64 for source
+//compatibility while compiling to ARM64 code, and <xmmintrin.h> refuses to be
+//included. It belongs to the ARM64 branch below, see GitHub #344.
+#  include <xmmintrin.h>
+#  define BOOST_CONTAINER_PREFETCH(p) \
+      _mm_prefetch(static_cast<const char*>(static_cast<const void*>(p)), _MM_HINT_T0)
+#elif defined(_MSC_VER) && (defined(_M_ARM) || defined(_M_ARM64) || defined(_M_ARM64EC))
+//ARM/ARM64/ARM64EC MSVC: __prefetch (PLD on ARM, PRFM PLDL1KEEP on ARM64)
+#  include <intrin.h>
+#  define BOOST_CONTAINER_PREFETCH(p) __prefetch(static_cast<const void*>(p))
+#else
+#  define BOOST_CONTAINER_PREFETCH(p) ((void)(p))
 #endif
 
 #endif   //#ifndef BOOST_CONTAINER_DETAIL_WORKAROUND_HPP

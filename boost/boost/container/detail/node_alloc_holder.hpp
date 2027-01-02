@@ -42,6 +42,7 @@
 // intrusive
 #include <boost/intrusive/detail/mpl.hpp>
 #include <boost/intrusive/options.hpp>
+#include <boost/intrusive/pointer_traits.hpp>
 // move
 #include <boost/move/utility_core.hpp>
 #if defined(BOOST_NO_CXX11_VARIADIC_TEMPLATES)
@@ -121,7 +122,7 @@ struct base_node
    }
 
    inline T &get_data()
-   {  return *move_detail::force_ptr<T*>(&this->m_storage);   }
+   {  return *move_detail::launder_cast<T*>(&this->m_storage);   }
 
    inline const T &get_data() const
    {  return *move_detail::launder_cast<const T*>(&this->m_storage);  }
@@ -180,12 +181,21 @@ struct base_node
    private:
    base_node();
 
-   inline ~base_node()
-   { }
+   //Defaulted: the node is trivially destructible if the hook is
+   BOOST_DEFAULTED_FUNCTION(inline ~base_node(), {})
 };
 
 
 namespace dtl {
+
+//Base of the inserters of allocate_many_and_construct that have no result
+struct void_result_inserter
+{
+   typedef void result_type;
+
+   BOOST_CONTAINER_FORCEINLINE void result() const
+   {}
+};
 
 BOOST_INTRUSIVE_INSTANTIATE_DEFAULT_TYPE_TMPLT(key_compare)
 BOOST_INTRUSIVE_INSTANTIATE_DEFAULT_TYPE_TMPLT(key_equal)
@@ -323,17 +333,14 @@ struct node_alloc_holder
 
    explicit node_alloc_holder(BOOST_RV_REF(node_alloc_holder) x)
       : NodeAlloc(boost::move(BOOST_MOVE_TO_LV(x).node_alloc()))
-   {  this->icont().swap(x.icont());  }
+      , m_icont(boost::move(BOOST_MOVE_TO_LV(x).icont()))
+   {}
 
    explicit node_alloc_holder(const intrusive_key_compare &c)
       : m_icont(c)
    {}
 
    //helpers for move assignments
-   explicit node_alloc_holder(BOOST_RV_REF(node_alloc_holder) x, const intrusive_key_compare &c)
-      : NodeAlloc(boost::move(BOOST_MOVE_TO_LV(x).node_alloc())), m_icont(c)
-   {  this->icont().swap(x.icont());  }
-
    explicit node_alloc_holder(BOOST_RV_REF(node_alloc_holder) x, const intrusive_bucket_traits& bt, const val_hasher &hf, const val_equal &eql)
       : NodeAlloc(boost::move(BOOST_MOVE_TO_LV(x).node_alloc()))
       , m_icont( bt
@@ -413,33 +420,6 @@ struct node_alloc_holder
       return (p);
    }
 
-   template<class KeyConvertible>
-   NodePtr create_node_from_key(BOOST_FWD_REF(KeyConvertible) key)
-   {
-      NodePtr p = this->allocate_one();
-      BOOST_CONTAINER_TRY{
-         ::new(boost::movelib::iterator_to_raw_pointer(p), boost_container_new_t()) Node;
-         NodeAlloc &na = this->node_alloc();
-         node_allocator_traits_type::construct
-            (na, dtl::addressof(p->get_real_data().first), boost::forward<KeyConvertible>(key));
-         BOOST_CONTAINER_TRY{
-            node_allocator_traits_type::construct(na, dtl::addressof(p->get_real_data().second));
-         }
-         BOOST_CONTAINER_CATCH(...){
-            node_allocator_traits_type::destroy(na, dtl::addressof(p->get_real_data().first));
-            BOOST_CONTAINER_RETHROW;
-         }
-         BOOST_CONTAINER_CATCH_END
-      }
-      BOOST_CONTAINER_CATCH(...) {
-         p->destroy_header();
-         this->node_alloc().deallocate(p, 1);
-         BOOST_CONTAINER_RETHROW
-      }
-      BOOST_CONTAINER_CATCH_END
-      return (p);
-   }
-
    void destroy_node(const NodePtr &nodep)
    {
       boost::movelib::to_raw_pointer(nodep)->destructor(this->node_alloc());
@@ -453,8 +433,11 @@ struct node_alloc_holder
       dtl::swap_alloc(this->node_alloc(), x.node_alloc(), flag);
    }
 
+   //Constructs n nodes from beg and passes each node to inserter(Node &).
+   //Returns inserter.result() (of type Inserter::result_type, it can be void),
+   //called on the copy of inserter that received the nodes.
    template<class FwdIterator, class Inserter>
-   void allocate_many_and_construct
+   typename Inserter::result_type allocate_many_and_construct
       (FwdIterator beg, size_type n, Inserter inserter)
    {
       if(n){
@@ -469,34 +452,33 @@ struct node_alloc_holder
          multialloc_iterator_t itlast = chain.last();
          chain.clear();
 
-         Node *p = 0;
-            BOOST_CONTAINER_TRY{
-            Deallocator node_deallocator(NodePtr(), nalloc);
-            dtl::scoped_node_destructor<NodeAlloc> sdestructor(nalloc, 0);
+         BOOST_CONTAINER_TRY{
             while(n){
                --n;
-               p = boost::movelib::iterator_to_raw_pointer(itbeg);
+               //The node is removed from the chain: node_deallocator owns it until it is inserted
+               Deallocator node_deallocator(boost::intrusive::pointer_traits<NodePtr>::pointer_to(*itbeg), nalloc);
+               Node * const p = boost::movelib::to_raw_pointer(node_deallocator.get());
                ++itbeg; //Increment iterator before overwriting pointed memory
-               //This does not throw
-               ::new(boost::movelib::iterator_to_raw_pointer(p), boost_container_new_t())
-                  Node(iterator_arg_t(), nalloc, beg);
-               sdestructor.set(p);
+               //The value constructor can throw
+               ::new(p, boost_container_new_t()) Node(iterator_arg_t(), nalloc, beg);
+               dtl::scoped_node_destructor<NodeAlloc> sdestructor(nalloc, p);
                ++beg;
                //This can throw in some containers (predicate might throw).
-               //(sdestructor will destruct the node and node_deallocator will deallocate it in case of exception)
                inserter(*p);
                sdestructor.release();
+               node_deallocator.release();
             }
-            sdestructor.release();
-            node_deallocator.release();
          }
          BOOST_CONTAINER_CATCH(...){
-            chain.incorporate_after(chain.last(), &*itbeg, &*itlast, n);
-            node_allocator_version_traits_type::deallocate_individual(this->node_alloc(), chain);
+            if(n){
+               chain.incorporate_after(chain.last(), &*itbeg, &*itlast, n);
+               node_allocator_version_traits_type::deallocate_individual(this->node_alloc(), chain);
+            }
             BOOST_CONTAINER_RETHROW
          }
          BOOST_CONTAINER_CATCH_END
       }
+      return inserter.result();
    }
 
    inline void clear(version_1)
@@ -601,9 +583,6 @@ template<class Node, class KeyOfValue>
 struct key_of_node : KeyOfValue
 {
    typedef typename KeyOfValue::type type;
-
-   inline key_of_node()
-   {}
 
    inline const type& operator()(const Node& x) const
    {  return this->KeyOfValue::operator()(x.get_data());  }

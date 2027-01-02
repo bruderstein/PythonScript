@@ -21,7 +21,7 @@
 
 #include <boost/move/detail/config_begin.hpp>
 #include <boost/move/detail/workaround.hpp>
-#include <boost/move/detail/unique_ptr_meta_utils.hpp>
+#include <boost/move/detail/type_traits.hpp>
 #include <boost/move/utility_core.hpp>
 
 #include <cstddef>   //For std::size_t,std::nullptr_t
@@ -31,9 +31,16 @@
 
 namespace boost{
 // @cond
+namespace movelib {
+
+template <class T>
+struct default_delete;
+
+}  //namespace movelib {
+
 namespace move_upd {
 
-namespace bmupmu = ::boost::move_upmu;
+namespace bmupmu = ::boost::move_detail;
 
 ////////////////////////////////////////
 ////        enable_def_del
@@ -100,25 +107,25 @@ struct is_array_del
 {};
 
 template<class T>
-void call_delete(T *p, is_array_del<true>)
+BOOST_MOVE_FORCEINLINE BOOST_MOVE_CXX20_CONSTEXPR void call_delete(T *p, is_array_del<true>)
 {
    delete [] p;
 }
 
 template<class T>
-void call_delete(T *p, is_array_del<false>)
+BOOST_MOVE_FORCEINLINE BOOST_MOVE_CXX20_CONSTEXPR void call_delete(T *p, is_array_del<false>)
 {
    delete p;
 }
 
 template< class T, class U
         , bool enable =  def_del_compatible_cond< U, T>::value &&
-                        !move_upmu::is_array<T>::value &&
-                        !move_upmu::is_same<typename move_upmu::remove_cv<T>::type, void>::value &&
-                        !move_upmu::is_same<typename move_upmu::remove_cv<U>::type, typename move_upmu::remove_cv<T>::type>::value
+                        !move_detail::is_array<T>::value &&
+                        !move_detail::is_same<typename move_detail::remove_cv<T>::type, void>::value &&
+                        !move_detail::is_same<typename move_detail::remove_cv<U>::type, typename move_detail::remove_cv<T>::type>::value
         >
 struct missing_virtual_destructor_default_delete
-{  static const bool value = !move_upmu::has_virtual_destructor<T>::value;  };
+{  static const bool value = !move_detail::has_virtual_destructor<T>::value;  };
 
 template<class T, class U>
 struct missing_virtual_destructor_default_delete<T, U, false>
@@ -144,7 +151,7 @@ struct missing_virtual_destructor< ::boost::movelib::default_delete<T>, U >
 namespace movelib {
 
 namespace bmupd = boost::move_upd;
-namespace bmupmu = ::boost::move_upmu;
+namespace bmupmu = ::boost::move_detail;
 
 //!The class template <tt>default_delete</tt> serves as the default deleter
 //!(destruction policy) for the class template <tt>unique_ptr</tt>.
@@ -157,7 +164,7 @@ struct default_delete
    //!
    BOOST_CONSTEXPR default_delete()
    //Avoid "defaulted on its first declaration must not have an exception-specification" error for GCC 4.6
-   #if !defined(BOOST_GCC) || (BOOST_GCC < 40600 && BOOST_GCC >= 40700) || defined(BOOST_MOVE_DOXYGEN_INVOKED)
+   #if !defined(BOOST_GCC) || (BOOST_GCC < 40600 || BOOST_GCC >= 40700) || defined(BOOST_MOVE_DOXYGEN_INVOKED)
    BOOST_NOEXCEPT
    #endif
    #if !defined(BOOST_NO_CXX11_DEFAULTED_FUNCTIONS) || defined(BOOST_MOVE_DOXYGEN_INVOKED)
@@ -177,14 +184,14 @@ struct default_delete
    typedef typename bmupmu::remove_extent<T>::type element_type;
    #endif
 
-   //! <b>Effects</b>: Constructs a default_delete object from another <tt>default_delete<U></tt> object.
+   //! <b>Effects</b>: Constructs a default_delete object from another <tt>default_delete&lt;U&gt;</tt> object.
    //!
    //! <b>Remarks</b>: This constructor shall not participate in overload resolution unless:
    //!   - If T is not an array type and U* is implicitly convertible to T*.
-   //!   - If T is an array type and U* is a more CV qualified pointer to remove_extent<T>::type.
+   //!   - If T is an array type and U* is a more CV qualified pointer to remove_extent&lt;T&gt;::type.
    template <class U>
-   default_delete(const default_delete<U>&
-      BOOST_MOVE_DOCIGN(BOOST_MOVE_I typename bmupd::enable_def_del<U BOOST_MOVE_I T>::type* =0)
+   BOOST_MOVE_CXX20_CONSTEXPR default_delete(const default_delete<U>&
+      BOOST_MOVE_DOCIGN(BOOST_MOVE_I typename bmupd::enable_def_del<U BOOST_MOVE_I T>::type* = BOOST_NULLPTR)
       ) BOOST_NOEXCEPT
    {
       //If T is not an array type, U derives from T
@@ -192,13 +199,16 @@ struct default_delete
       BOOST_MOVE_STATIC_ASSERT(( !bmupd::missing_virtual_destructor<default_delete, U>::value ));
    }
 
-   //! <b>Effects</b>: Constructs a default_delete object from another <tt>default_delete<U></tt> object.
+   //! <b>Effects</b>: Assigns another <tt>default_delete&lt;U&gt;</tt> object. default_delete has no state,
+   //!   so this function has no effect.
    //!
-   //! <b>Remarks</b>: This constructor shall not participate in overload resolution unless:
+   //! <b>Returns</b>: <tt>*this</tt>.
+   //!
+   //! <b>Remarks</b>: This operator shall not participate in overload resolution unless:
    //!   - If T is not an array type and U* is implicitly convertible to T*.
-   //!   - If T is an array type and U* is a more CV qualified pointer to remove_extent<T>::type.
+   //!   - If T is an array type and U* is a more CV qualified pointer to remove_extent&lt;T&gt;::type.
    template <class U>
-   BOOST_MOVE_DOC1ST(default_delete&, 
+   BOOST_MOVE_CXX20_CONSTEXPR BOOST_MOVE_DOC1ST(default_delete&, 
       typename bmupd::enable_def_del<U BOOST_MOVE_I T BOOST_MOVE_I default_delete &>::type)
       operator=(const default_delete<U>&) BOOST_NOEXCEPT
    {
@@ -208,18 +218,20 @@ struct default_delete
       return *this;
    }
 
-   //! <b>Effects</b>: if T is not an array type, calls <tt>delete</tt> on static_cast<T*>(ptr),
-   //!   otherwise calls <tt>delete[]</tt> on static_cast<remove_extent<T>::type*>(ptr).
+   //! <b>Effects</b>: if T is not an array type, calls <tt>delete</tt> on static_cast&lt;T*&gt;(ptr),
+   //!   otherwise calls <tt>delete[]</tt> on static_cast&lt;remove_extent&lt;T&gt;::type*&gt;(ptr).
    //!
    //! <b>Remarks</b>: If U is an incomplete type, the program is ill-formed.
    //!   This operator shall not participate in overload resolution unless:
    //!      - T is not an array type and U* is convertible to T*, OR
-   //!      - T is an array type, and remove_cv<U>::type is the same type as
-   //!         remove_cv<remove_extent<T>::type>::type and U* is convertible to remove_extent<T>::type*.
+   //!      - T is an array type, and remove_cv&lt;U&gt;::type is the same type as
+   //!         remove_cv&lt;remove_extent&lt;T&gt;::type&gt;::type and U* is convertible to remove_extent&lt;T&gt;::type*.
    template <class U>
-   BOOST_MOVE_DOC1ST(void, typename bmupd::enable_defdel_call<U BOOST_MOVE_I T BOOST_MOVE_I void>::type)
+   BOOST_MOVE_FORCEINLINE BOOST_MOVE_CXX20_CONSTEXPR BOOST_MOVE_DOC1ST(void, typename bmupd::enable_defdel_call<U BOOST_MOVE_I T BOOST_MOVE_I void>::type)
       operator()(U* ptr) const BOOST_NOEXCEPT
    {
+      //T must not be (cv) void: deleting a pointer to void is undefined behavior
+      BOOST_MOVE_STATIC_ASSERT(( !bmupmu::is_void<element_type>::value ));
       //U must be a complete type
       BOOST_MOVE_STATIC_ASSERT(sizeof(U) > 0);
       //If T is not an array type, U derives from T
@@ -229,10 +241,14 @@ struct default_delete
       move_upd::call_delete(p, move_upd::is_array_del<bmupmu::is_array<T>::value>());
    }
 
-   //! <b>Effects</b>: Same as <tt>(*this)(static_cast<element_type*>(nullptr))</tt>.
+   //! <b>Effects</b>: Same as <tt>(*this)(static_cast&lt;element_type*&gt;(nullptr))</tt>.
    //!
-   void operator()(BOOST_MOVE_DOC0PTR(bmupd::nullptr_type)) const BOOST_NOEXCEPT
-   {  BOOST_MOVE_STATIC_ASSERT(sizeof(element_type) > 0);  }
+   BOOST_MOVE_FORCEINLINE BOOST_MOVE_CXX20_CONSTEXPR void operator()(BOOST_MOVE_DOC0PTR(bmupd::nullptr_type)) const BOOST_NOEXCEPT
+   {
+      //T must not be (cv) void: deleting a pointer to void is undefined behavior
+      BOOST_MOVE_STATIC_ASSERT(( !bmupmu::is_void<element_type>::value ));
+      BOOST_MOVE_STATIC_ASSERT(sizeof(element_type) > 0);
+   }
 };
 
 }  //namespace movelib {

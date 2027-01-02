@@ -15,6 +15,8 @@
 #include <boost/move/detail/config_begin.hpp>
 
 #include <boost/move/algo/detail/adaptive_sort_merge.hpp>
+#include <boost/move/algo/detail/rotate.hpp>
+#include <boost/move/detail/type_traits.hpp>
 #include <cassert>
 
 #if defined(BOOST_CLANG) || (defined(BOOST_GCC) && (BOOST_GCC >= 40600))
@@ -110,6 +112,19 @@ typename iter_size<RandIt>::type
    //If there is no enough buffer for the insertion sort step, just avoid the external buffer
    size_type kbuf = min_value<size_type>(l_build_buf, size_type(xbuf.capacity()));
    kbuf = kbuf < l_base ? 0 : kbuf;
+
+   //op_merge_left_step_multiple below doubles the merged length starting from
+   //l_base, so it consumes exactly l_base*2^k elements of the saved buffer, and
+   //only the consumed elements are restored. A bigger kbuf would leave the
+   //surplus elements moved-from, so round kbuf down to a power of two multiple
+   //of l_base. l_build_buf already is such a multiple (see the assert above).
+   if(kbuf && kbuf != l_build_buf){
+      size_type l_rounded = l_base;
+      while(size_type(l_rounded*2u) <= kbuf){
+         l_rounded = size_type(l_rounded*2u);
+      }
+      kbuf = l_rounded;
+   }
 
    if(kbuf){
       //Backup internal buffer values in external buffer so they can be overwritten
@@ -308,13 +323,13 @@ bool adaptive_sort_combine_all_blocks
       //Combine to form l_merged*2 segments
       if(n_keys){
          size_type upper_n_keys_this_iter = size_type(2u*l_merged/l_block);
-         if(upper_n_keys_this_iter > 256){
+         if(upper_n_keys_this_iter > AdaptiveLocalKeyCount){
             adaptive_sort_combine_blocks
                ( keys, comp, !use_internal_buf || is_merge_left ? first : first-l_block
                , l_data, l_merged, l_block, use_internal_buf, common_xbuf, xbuf, comp, is_merge_left);
          }
          else{
-            unsigned char uint_keys[256];
+            unsigned char uint_keys[AdaptiveLocalKeyCount];
             adaptive_sort_combine_blocks
                ( uint_keys, less(), !use_internal_buf || is_merge_left ? first : first-l_block
                , l_data, l_merged, l_block, use_internal_buf, common_xbuf, xbuf, comp, is_merge_left);
@@ -358,7 +373,8 @@ void adaptive_sort_final_merge( bool buffer_right
                               , typename iter_size<RandIt>::type const n_keys
                               , typename iter_size<RandIt>::type const len
                               , XBuf & xbuf
-                              , Compare comp)
+                              , Compare comp
+                              , bool unique_keys)
 {
    //assert(n_keys || xbuf.size() == l_intbuf);
    xbuf.clear();
@@ -370,7 +386,12 @@ void adaptive_sort_final_merge( bool buffer_right
       //Use stable sort as some buffer elements might not be unique (see non_unique_buf)
       stable_sort(first+len-l_intbuf, first+len, comp, xbuf);
       stable_merge( first+n_keys, first+len-l_intbuf, first+len,    antistable<Compare>(comp), xbuf);
-      unstable_sort(first, first+n_keys, comp, xbuf);
+      if(unique_keys){
+         unstable_sort(first, first+n_keys, comp, xbuf);
+      }
+      else{
+         stable_sort(first, first+n_keys, comp, xbuf);
+      }
       stable_merge(first, first+n_keys, first+len, comp, xbuf);
    }
    else{
@@ -395,6 +416,7 @@ template<class RandIt, class Compare, class Unsigned, class XBuf>
 bool adaptive_sort_build_params
    (RandIt first, Unsigned const len, Compare comp
    , Unsigned &n_keys, Unsigned &l_intbuf, Unsigned &l_base, Unsigned &l_build_buf
+   , bool &non_unique_buf
    , XBuf & xbuf
    )
 {
@@ -402,9 +424,10 @@ bool adaptive_sort_build_params
 
    //Calculate ideal parameters and try to collect needed unique keys
    l_base = 0u;
+   non_unique_buf = false;
 
    //Try to find a value near sqrt(len) that is 2^N*l_base where
-   //l_base <= AdaptiveSortInsertionSortThreshold. This property is important
+   //l_base <= MergeSortInsertionSortThreshold. This property is important
    //as build_blocks merges to the left iteratively duplicating the
    //merged size and all the buffer must be used just before the final
    //merge to right step. This guarantees "build_blocks" produces 
@@ -430,6 +453,10 @@ bool adaptive_sort_build_params
          (l_intbuf, size_type((size_type(len-l_intbuf)-1u)/l_intbuf+1u))){
       n_keys = 0u;
       l_build_buf = l_intbuf;
+      //The keys are integers stored in the external buffer, so no unique
+      //element is collected and the internal buffer is made of arbitrary
+      //elements whose relative order must be preserved
+      non_unique_buf = true;
    }
    else{
       //Try to achieve a l_build_buf of length l_intbuf*2, so that we can merge with that
@@ -439,9 +466,9 @@ bool adaptive_sort_build_params
       //If available memory is 2*sqrt(l), then only sqrt(l) unique keys are needed,
       //(to be used for keys in combine_all_blocks) as the whole l_build_buf
       //will be backuped in the buffer during build_blocks.
-      bool const non_unique_buf = xbuf.capacity() >= l_intbuf;
+      non_unique_buf = xbuf.capacity() >= l_intbuf;
       size_type const to_collect = non_unique_buf ? n_min_ideal_keys : size_type(l_intbuf*2u);
-      size_type collected = collect_unique(first, first+len, to_collect, comp, xbuf);
+      size_type collected = collect_unique(first, first+len, to_collect, comp, xbuf, collect_unsorted_t());
 
       //If available memory is 2*sqrt(l), then for "build_params" 
       //the situation is the same as if 2*l_intbuf were collected.
@@ -453,10 +480,12 @@ bool adaptive_sort_build_params
          //l_intbuf*2 elements found. Use all of them in the build phase 
          l_build_buf = size_type(l_intbuf*2);
          n_keys = l_intbuf;
+         non_unique_buf = false;
       }
       else if(collected >= (n_min_ideal_keys+l_intbuf)){ 
          l_build_buf = l_intbuf;
          n_keys = size_type(collected - l_intbuf);
+         non_unique_buf = false;
       }
       //If collected keys are not enough, try to fix n_keys and l_intbuf. If no fix
       //is possible (due to very low unique keys), then go to a slow sort based on rotations.
@@ -472,10 +501,11 @@ bool adaptive_sort_build_params
          while(n_keys > collected){
             n_keys/=2;
          }
-         //AdaptiveSortInsertionSortThreshold is always power of two so the minimum is power of two
-         l_base = min_value<Unsigned>(n_keys, AdaptiveSortInsertionSortThreshold);
+         //MergeSortInsertionSortThreshold is always power of two so the minimum is power of two
+         l_base = min_value<Unsigned>(n_keys, MergeSortInsertionSortThreshold);
          l_intbuf = 0;
          l_build_buf = n_keys;
+         non_unique_buf = false;
       }
       assert((n_keys+l_intbuf) >= l_build_buf);
    }
@@ -550,7 +580,7 @@ void adaptive_sort_impl
    typedef typename iter_size<RandIt>::type         size_type;
 
    //Small sorts go directly to insertion sort
-   if(len <= size_type(AdaptiveSortInsertionSortThreshold)){
+   if(len <= size_type(MergeSortInsertionSortThreshold)){
       insertion_sort(first, first + len, comp);
    }
    else if((len-len/2) <= xbuf.capacity()){
@@ -558,16 +588,19 @@ void adaptive_sort_impl
    }
    else{
       //Make sure it is at least four
-      BOOST_MOVE_STATIC_ASSERT(AdaptiveSortInsertionSortThreshold >= 4);
+      BOOST_MOVE_STATIC_ASSERT(MergeSortInsertionSortThreshold >= 4);
 
       size_type l_base = 0;
       size_type l_intbuf = 0;
       size_type n_keys = 0;
       size_type l_build_buf = 0;
+      //True if the internal buffer is made of elements that are not necessarily
+      //unique, which means their relative order must be preserved
+      bool non_unique_buf = false;
 
       //Calculate and extract needed unique elements. If a minimum is not achieved
       //fallback to a slow stable sort
-      if(!adaptive_sort_build_params(first, len, comp, n_keys, l_intbuf, l_base, l_build_buf, xbuf)){
+      if(!adaptive_sort_build_params(first, len, comp, n_keys, l_intbuf, l_base, l_build_buf, non_unique_buf, xbuf)){
          stable_sort(first, first+len, comp, xbuf);
       }
       else{
@@ -586,12 +619,57 @@ void adaptive_sort_impl
          BOOST_MOVE_ADAPTIVE_SORT_PRINT_L1("   After build_blocks:   ", len);
 
          //Non-trivial merge
+         size_type const n_keys_before_combine = n_keys;
          bool const buffer_right = adaptive_sort_combine_all_blocks
             (first, n_keys, first+n_keys, size_type(len-n_keys), l_merged, l_intbuf, xbuf, comp);
 
+         //If the internal buffer was absorbed by the keys, the key range holds
+         //the buffer elements too, which are not unique if non_unique_buf
+         bool const unique_keys = !non_unique_buf || n_keys <= n_keys_before_combine;
+
          //Sort keys and buffer and merge the whole sequence
-         adaptive_sort_final_merge(buffer_right, first, l_intbuf, n_keys, len, xbuf, comp);
+         adaptive_sort_final_merge(buffer_right, first, l_intbuf, n_keys, len, xbuf, comp, unique_keys);
       }
+   }
+}
+
+//Runs the sort with an internal buffer of StackBytes bytes held on the stack.
+//It is a separate function so that the storage only exists in this frame.
+template<std::size_t StackBytes, class RandIt, class Compare>
+void adaptive_sort_with_stack_buffer
+   (RandIt first, typename iter_size<RandIt>::type const len, Compare comp)
+{
+   typedef typename iterator_traits<RandIt>::value_type value_type;
+   typedef typename iter_size<RandIt>::type             size_type;
+
+   typename ::boost::move_detail::aligned_storage
+      < StackBytes
+      , ::boost::move_detail::alignment_of<value_type>::value>::type storage;
+
+   //The xbuf destructor destroys whatever is left in the storage
+   adaptive_xbuf<value_type, value_type*, size_type> xbuf
+      ( static_cast<value_type*>(static_cast<void*>(&storage))
+      , (stack_buffer_capacity<StackBytes, size_type, value_type>()));
+   adaptive_sort_impl(first, len, comp, xbuf);
+}
+
+//Runs the sort with the stack buffer if it is bigger than the supplied
+//storage, and with the supplied storage otherwise.
+template<std::size_t StackBytes, class RandIt, class RandRawIt, class Compare>
+void adaptive_sort_dispatch
+   ( RandIt first, typename iter_size<RandIt>::type const len, Compare comp
+   , RandRawIt uninitialized, typename iter_size<RandIt>::type uninitialized_len)
+{
+   typedef typename iter_size<RandIt>::type             size_type;
+   typedef typename iterator_traits<RandIt>::value_type value_type;
+
+   if( StackBytes && sizeof(value_type) <= StackBytes
+    && uninitialized_len < (stack_buffer_capacity<StackBytes, size_type, value_type>()) ){
+      adaptive_sort_with_stack_buffer<StackBytes>(first, len, comp);
+   }
+   else{
+      adaptive_xbuf<value_type, RandRawIt, size_type> xbuf(uninitialized, uninitialized_len);
+      adaptive_sort_impl(first, len, comp, xbuf);
    }
 }
 
@@ -610,7 +688,7 @@ void adaptive_sort_impl
 //!
 //! <b>Parameters</b>:
 //!   - first, last: the range of elements to sort
-//!   - comp: comparison function object which returns true if the first argument is is ordered before the second.
+//!   - comp: comparison function object which returns true if the first argument is ordered before the second.
 //!   - uninitialized, uninitialized_len: raw storage starting on "uninitialized", able to hold "uninitialized_len"
 //!      elements of type iterator_traits<RandIt>::value_type. Maximum performance is achieved when uninitialized_len
 //!      is ceil(std::distance(first, last)/2).
@@ -621,7 +699,12 @@ void adaptive_sort_impl
 //! <b>Complexity</b>: Always K x O(Nxlog(N)) comparisons and move assignments/constructors/swaps.
 //!   Comparisons are close to minimum even with no additional memory. Constant factor for data movement is minimized
 //!   when uninitialized_len is ceil(std::distance(first, last)/2). Pretty good enough performance is achieved when
-//!   ceil(sqrt(std::distance(first, last)))*2.
+//!   uninitialized_len is ceil(sqrt(std::distance(first, last)))*2.
+//!
+//! <b>Note</b>: A constant amount of stack (see AdaptiveDefaultStackBytes) is
+//!   also used as an internal buffer when it is bigger than "uninitialized_len",
+//!   which keeps the O(1) extra memory guarantee. Use the overload that takes
+//!   an explicit "StackBytes" to change or disable that buffer.
 //!
 //! <b>Caution</b>: Experimental implementation, not production-ready.
 template<class RandIt, class RandRawIt, class Compare>
@@ -630,17 +713,49 @@ void adaptive_sort( RandIt first, RandIt last, Compare comp
                , typename iter_size<RandIt>::type uninitialized_len)
 {
    typedef typename iter_size<RandIt>::type  size_type;
-   typedef typename iterator_traits<RandIt>::value_type value_type;
-
-   ::boost::movelib::adaptive_xbuf<value_type, RandRawIt, size_type> xbuf(uninitialized, uninitialized_len);
-   ::boost::movelib::detail_adaptive::adaptive_sort_impl(first, size_type(last - first), comp, xbuf);
+   ::boost::movelib::detail_adaptive::adaptive_sort_dispatch
+      < ::boost::movelib::detail_adaptive::AdaptiveDefaultStackBytes>
+         (first, size_type(last - first), comp, uninitialized, uninitialized_len);
 }
 
+//! <b>Effects</b>: Same as <tt>adaptive_sort(first, last, comp, (value_type*)0, 0u)</tt>,
+//!   where value_type is <tt>iterator_traits&lt;RandIt&gt;::value_type</tt>.
 template<class RandIt, class Compare>
 void adaptive_sort( RandIt first, RandIt last, Compare comp)
 {
    typedef typename iterator_traits<RandIt>::value_type value_type;
    adaptive_sort(first, last, comp, (value_type*)0, 0u);
+}
+
+//! <b>Effects</b>: Same as the overloads above, but "StackBytes" bytes of stack
+//!   are used as the internal buffer whenever that is bigger than the supplied
+//!   storage. Since it is a constant amount of memory, the O(1) extra memory
+//!   guarantee is preserved. Small sorts are several times faster with it,
+//!   because they can avoid the block based algorithm altogether.
+//!
+//! <b>Parameters</b>:
+//!   - StackBytes: size in bytes of the stack buffer. It must be given
+//!      explicitly. Zero disables the stack buffer, and so does a
+//!      value_type bigger than "StackBytes".
+//!
+//! <b>Caution</b>: Experimental implementation, not production-ready.
+template<std::size_t StackBytes, class RandIt, class RandRawIt, class Compare>
+void adaptive_sort( RandIt first, RandIt last, Compare comp
+               , RandRawIt uninitialized
+               , typename iter_size<RandIt>::type uninitialized_len)
+{
+   typedef typename iter_size<RandIt>::type  size_type;
+   ::boost::movelib::detail_adaptive::adaptive_sort_dispatch<StackBytes>
+      (first, size_type(last - first), comp, uninitialized, uninitialized_len);
+}
+
+//! <b>Effects</b>: Same as <tt>adaptive_sort&lt;StackBytes&gt;(first, last, comp, (value_type*)0, 0u)</tt>,
+//!   where value_type is <tt>iterator_traits&lt;RandIt&gt;::value_type</tt>.
+template<std::size_t StackBytes, class RandIt, class Compare>
+void adaptive_sort( RandIt first, RandIt last, Compare comp)
+{
+   typedef typename iterator_traits<RandIt>::value_type value_type;
+   adaptive_sort<StackBytes>(first, last, comp, (value_type*)0, 0u);
 }
 
 }  //namespace movelib {

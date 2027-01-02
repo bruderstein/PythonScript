@@ -48,11 +48,13 @@ Scintilla Methods
 .. class:: Editor
 
 .. property:: hwnd
+   :no-index:
 
    Returns the handles of the two Scintilla windows of the editor object.
    Editor.hwnd refers to the active window handle, while editor1 and editor2 return the concrete handles.
 
 .. method:: editor.getCharacterPointer() -> str
+   :no-index:
 
    Gets a copy of the text of the document, without first allowing Scintilla to make it's copy of it.
    In practice, that means it does exactly the same as ``editor.getText``, however, if you have the possibility
@@ -5194,16 +5196,19 @@ Helper Methods
 
 
 .. method:: editor.clearCallbacks(function)
+   :no-index:
 
    Clears all callbacks for a given function
 
 
 .. method:: editor.clearCallbacks(eventsList)
+   :no-index:
 
    Clears all callbacks for the given list of events
 
 
 .. method:: editor.clearCallbacks(function, eventsList)
+   :no-index:
 
    Clears the callback for the given callback function for the list of events
 
@@ -5402,24 +5407,28 @@ Helper Methods
    The handler function receives a single match parameter, which is similar to a re.MatchObject object
 
 .. method:: editor.search(search, handlerFunction, flags)
+   :no-index:
 
    Searches the document for given search text, and calls the handlerFunction with each match.
    The handler function receives a single match parameter, which is similar to a re.MatchObject object.
    Flags are the flags from the re module, specifically only re.IGNORECASE has an effect here.
 
 .. method:: editor.search(search, handlerFunction, flags, startPosition)
+   :no-index:
 
    Searches the document from the given startPosition for given search text, and calls the handlerFunction with each match.
    The handler function receives a single match parameter, which is similar to a re.MatchObject object.
    Flags are the flags from the re module, specifically only re.IGNORECASE has an effect here.
 
 .. method:: editor.search(search, handlerFunction, flags, startPosition, endPosition)
+   :no-index:
 
    Searches the document from the given startPosition to the given endPosition for given search text,
    and calls the handlerFunction with each match. The handler function receives a single match parameter,
    which is similar to a re.MatchObject object. Flags are the flags from the re module, specifically only re.IGNORECASE has an effect here.
 
 .. method:: editor.search(search, handlerFunction, flags, startPosition, endPosition, maxCount)
+   :no-index:
 
    Searches the document from the given startPosition to the given endPosition for given search text,
    and calls the handlerFunction with each match. The search ends when maxCount matches have been located.
